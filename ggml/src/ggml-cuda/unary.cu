@@ -91,7 +91,7 @@ static __device__ __forceinline__ float op_expm1(float x) {
 }
 
 static __device__ __forceinline__ float op_softplus(float x) {
-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+    return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
 static __device__ __forceinline__ float op_elu(float x) {
@@ -107,7 +107,7 @@ static __device__ __forceinline__ float op_ceil(float x) {
 }
 
 static __device__ __forceinline__ float op_round(float x) {
-    return round(x);
+    return roundf(x);
 }
 
 static __device__ __forceinline__ float op_trunc(float x) {
@@ -124,7 +124,7 @@ static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
     }
 
     ggml_cuda_pdl_sync();
-    dst[i] = (T)op((float)x[i]);
+    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[i])));
 }
 
 template <float (*op)(float), typename T>
@@ -134,23 +134,83 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
     ggml_cuda_kernel_launch(unary_op_kernel<op, T>, launch_params, x, dst, k);
 }
 
+template <float (*op)(float), typename T>
+static __global__ void unary_op_kernel_strided(
+        const T * x, T * dst, const int k,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    int64_t rem = i;
+    const int64_t i0 = rem % ne00; rem /= ne00;
+    const int64_t i1 = rem % ne01; rem /= ne01;
+    const int64_t i2 = rem % ne02;
+    const int64_t i3 = rem / ne02;
+    const size_t src_byte_offset = i0 * nb00 + i1 * nb01 + i2 * nb02 + i3 * nb03;
+    const size_t dst_byte_offset = i0 * nb0  + i1 * nb1  + i2 * nb2  + i3 * nb3;
+    const T * src_ptr = (const T *)((const char *)x   + src_byte_offset);
+          T * dst_ptr = (      T *)((      char *)dst + dst_byte_offset);
+
+    ggml_cuda_pdl_sync();
+    *dst_ptr = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
+}
+
+template <float (*op)(float), typename T>
+static void unary_cuda_strided(
+        const T * x, T * dst, const int k,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
+        cudaStream_t stream) {
+    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params,
+        x, dst, k, ne00, ne01, ne02, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
+}
+
 template <float (*op)(float)>
 void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const void * src0_d = src0->data;
     void * dst_d = dst->data;
+
     cudaStream_t stream = ctx.stream();
 
-    GGML_ASSERT(ggml_is_contiguous(src0));
-
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
+    GGML_ASSERT(ggml_are_same_shape(src0, dst));
 
-    if (src0->type == GGML_TYPE_F16) {
-        unary_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), stream);
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
+        if (src0->type == GGML_TYPE_F16) {
+            unary_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), stream);
+        } else if (src0->type == GGML_TYPE_BF16) {
+            unary_cuda<op>((const nv_bfloat16 *)src0_d, (nv_bfloat16 *)dst_d, ggml_nelements(src0), stream);
+        } else {
+            unary_cuda<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), stream);
+        }
     } else {
-        unary_cuda<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), stream);
+        if (src0->type == GGML_TYPE_F16) {
+            unary_cuda_strided<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0),
+                src0->ne[0], src0->ne[1], src0->ne[2],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream);
+        } else if (src0->type == GGML_TYPE_BF16) {
+            unary_cuda_strided<op>((const nv_bfloat16 *)src0_d, (nv_bfloat16 *)dst_d, ggml_nelements(src0),
+                src0->ne[0], src0->ne[1], src0->ne[2],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream);
+        } else {
+            unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
+                src0->ne[0], src0->ne[1], src0->ne[2],
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream);
+        }
     }
 }
 
@@ -273,7 +333,7 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
 
     ggml_cuda_pdl_sync();
-    dst[i] = (T)(op((float)x[j0]) * (float)g[j1]);
+    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
 template <float (*op)(float), typename T>
@@ -299,8 +359,7 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(src0->nb[0] == ggml_element_size(src0));
     GGML_ASSERT(ggml_is_contiguous(dst));
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
     GGML_ASSERT(dst->ne[0] == nc);
     GGML_ASSERT(ggml_nrows(dst) == ggml_nrows(src0));
@@ -324,6 +383,16 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         }
 
         unary_gated_cuda<op>(src0_p, src1_p, (half *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(half), src1_o / sizeof(half), stream);
+    } else if (src0->type == GGML_TYPE_BF16) {
+        nv_bfloat16 * src0_p = (nv_bfloat16 *) src0_d;
+        nv_bfloat16 * src1_p = (nv_bfloat16 *) src1_d;
+
+        if (!src1) {
+            src0_p += swapped ? nc : 0;
+            src1_p += swapped ? 0 : nc;
+        }
+
+        unary_gated_cuda<op>(src0_p, src1_p, (nv_bfloat16 *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(nv_bfloat16), src1_o / sizeof(nv_bfloat16), stream);
     } else {
         float * src0_p = (float *) src0_d;
         float * src1_p = (float *) src1_d;
@@ -427,6 +496,81 @@ void ggml_cuda_op_swiglu_oai(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     swiglu_oai_cuda(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), alpha, limit, stream);
 }
 
+// swiglu_clamp
+
+template <typename T>
+static __global__ void swiglu_clamp_kernel(const T * gate, const T * up, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, float limit) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+    dst[i] = (T) ggml_cuda_op_swiglu_clamp_single((float) gate[j0], (float) up[j1], limit);
+}
+
+template <typename T>
+static void swiglu_clamp_cuda(const T * gate, const T * up, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, const float limit, cudaStream_t stream) {
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    swiglu_clamp_kernel<<<num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream>>>(gate, up, dst, k, n, o0, o1, limit);
+}
+
+void ggml_cuda_op_swiglu_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    void * src0_d = src0->data;
+    void * src1_d = src1 ? src1->data : src0->data;
+    const int64_t src0_o = src0->nb[1];
+    const int64_t src1_o = src1 ? src1->nb[1] : src0->nb[1];
+    void * dst_d = dst->data;
+    const int64_t nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(ggml_is_contiguous_1(src0));
+    GGML_ASSERT(src0->nb[0] == ggml_element_size(src0));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == dst->type);
+    GGML_ASSERT(dst->ne[0] == nc);
+    GGML_ASSERT(ggml_nrows(dst) == ggml_nrows(src0));
+
+    if (src1) {
+        GGML_ASSERT(ggml_is_contiguous_1(src1));
+        GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
+        GGML_ASSERT(src1->ne[0] == nc);
+        GGML_ASSERT(src0->type == src1->type);
+    }
+
+    const int32_t swapped = ggml_get_op_params_i32(dst, 1);
+    const float limit = ggml_get_op_params_f32(dst, 3);
+
+    if (src0->type == GGML_TYPE_F16) {
+        half * src0_p = (half *) src0_d;
+        half * src1_p = (half *) src1_d;
+
+        if (!src1) {
+            src0_p += swapped ? nc : 0;
+            src1_p += swapped ? 0 : nc;
+        }
+
+        swiglu_clamp_cuda(src0_p, src1_p, (half *) dst_d, ggml_nelements(dst), nc, src0_o / sizeof(half), src1_o / sizeof(half), limit, stream);
+    } else {
+        float * src0_p = (float *) src0_d;
+        float * src1_p = (float *) src1_d;
+
+        if (!src1) {
+            src0_p += swapped ? nc : 0;
+            src1_p += swapped ? 0 : nc;
+        }
+
+        swiglu_clamp_cuda(src0_p, src1_p, (float *) dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), limit, stream);
+    }
+}
+
 /* CUDA kernel + launcher for xIELU */
 
 template <typename T>
@@ -462,8 +606,8 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(ggml_is_contiguous(src0));
 
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16);
-    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT( dst->type == GGML_TYPE_F32 ||  dst->type == GGML_TYPE_F16 ||  dst->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
 
     const float alpha_n = ggml_get_op_params_f32(dst, 1);
@@ -473,6 +617,8 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (src0->type == GGML_TYPE_F16) {
         xielu_cuda((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), alpha_n, alpha_p, beta, eps, stream);
+    } else if (src0->type == GGML_TYPE_BF16) {
+        xielu_cuda((const nv_bfloat16 *)src0_d, (nv_bfloat16 *)dst_d, ggml_nelements(src0), alpha_n, alpha_p, beta, eps, stream);
     } else {
         xielu_cuda((const float *)src0_d, (float *)dst_d, ggml_nelements(src0), alpha_n, alpha_p, beta, eps, stream);
     }
@@ -589,7 +735,7 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     GGML_ASSERT(other_src->nb[0] == ggml_element_size(other_src));
     GGML_ASSERT(ggml_are_same_shape(unary_src, other_src));
 
-    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16);
+    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
     GGML_ASSERT(unary_src->type == other_src->type);
     GGML_ASSERT(unary_src->type == mul_node->type);
 
@@ -604,6 +750,10 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                              (half *) mul_node->data, k, nc,
                              unary_stride / sizeof(half), other_stride / sizeof(half), stream);
+    } else if (unary_src->type == GGML_TYPE_BF16) {
+        unary_gated_cuda<op>((const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
+                             (nv_bfloat16 *) mul_node->data, k, nc,
+                             unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
         unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,
@@ -642,5 +792,159 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
         unary_cuda<op_relu_sqr>((const half *)src->data, (half *)sqr_node->data, k, stream);
     } else {
         unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
+    }
+}
+
+/* unary_back */
+
+static __device__ __forceinline__ float op_unary_derivative(
+        ggml_unary_op op,
+        float x,
+        float p1,
+        float p2,
+        float p3,
+        float p4) {
+    switch (op) {
+        case GGML_UNARY_OP_ABS:
+            return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f);
+        case GGML_UNARY_OP_SGN:
+        case GGML_UNARY_OP_STEP:
+        case GGML_UNARY_OP_FLOOR:
+        case GGML_UNARY_OP_CEIL:
+        case GGML_UNARY_OP_ROUND:
+        case GGML_UNARY_OP_TRUNC:
+            return 0.0f;
+        case GGML_UNARY_OP_NEG:
+            return -1.0f;
+        case GGML_UNARY_OP_TANH: {
+            const float y = tanhf(x);
+            return 1.0f - y*y;
+        }
+        case GGML_UNARY_OP_ELU:
+            return x >= 0.0f ? 1.0f : expf(x);
+        case GGML_UNARY_OP_RELU:
+            return x > 0.0f ? 1.0f : 0.0f;
+        case GGML_UNARY_OP_SIGMOID: {
+            const float y = 1.0f/(1.0f + expf(-x));
+            return y*(1.0f - y);
+        }
+        case GGML_UNARY_OP_GELU: {
+            if (x >= 10.0f) {
+                return 1.0f;
+            }
+            if (x <= -10.0f) {
+                return 0.0f;
+            }
+            const float a = 0.044715f;
+            const float c = 0.7978845608028654f;
+            const float x2 = x*x;
+            const float inner = c*x*(1.0f + a*x2);
+            const float y = tanhf(inner);
+            return 0.5f*(1.0f + y) +
+                0.5f*x*(1.0f - y*y)*c*(1.0f + 3.0f*a*x2);
+        }
+        case GGML_UNARY_OP_GELU_QUICK: {
+            const float y = 1.0f/(1.0f + expf(-1.702f*x));
+            return y + 1.702f*x*y*(1.0f - y);
+        }
+        case GGML_UNARY_OP_SILU: {
+            const float y = 1.0f/(1.0f + expf(-x));
+            return y*(1.0f + x*(1.0f - y));
+        }
+        case GGML_UNARY_OP_HARDSWISH:
+            return x <= -3.0f ? 0.0f : (x >= 3.0f ? 1.0f : x/3.0f + 0.5f);
+        case GGML_UNARY_OP_HARDSIGMOID:
+            return x > -3.0f && x < 3.0f ? 1.0f/6.0f : 0.0f;
+        case GGML_UNARY_OP_EXP:
+        case GGML_UNARY_OP_EXPM1:
+            return expf(x);
+        case GGML_UNARY_OP_SOFTPLUS:
+            return 1.0f/(1.0f + expf(-x));
+        case GGML_UNARY_OP_GELU_ERF: {
+            if (x >= 10.0f) {
+                return 1.0f;
+            }
+            if (x <= -10.0f) {
+                return 0.0f;
+            }
+            const float inv_sqrt_2 = 0.7071067811865475f;
+            const float inv_sqrt_2pi = 0.3989422804014327f;
+            return 0.5f*(1.0f + erff(x*inv_sqrt_2)) +
+                x*expf(-0.5f*x*x)*inv_sqrt_2pi;
+        }
+        case GGML_UNARY_OP_XIELU:
+            if (x > 0.0f) {
+                return 2.0f*p2*x + p3;
+            }
+            return x < p4 ? p1*(expf(x) - 1.0f) + p3 : p3 - p1;
+        case GGML_UNARY_OP_COUNT:
+            return 0.0f;
+    }
+    return 0.0f;
+}
+
+template <typename T>
+static __global__ void unary_back_kernel(
+        const T * grad,
+        const T * x,
+        T * dst,
+        int64_t n,
+        ggml_unary_op op,
+        float p1,
+        float p2,
+        float p3,
+        float p4) {
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+    if (i < n) {
+        const float xf = ggml_cuda_cast<float>(x[i]);
+        const float gf = ggml_cuda_cast<float>(grad[i]);
+        dst[i] = ggml_cuda_cast<T>(gf*op_unary_derivative(op, xf, p1, p2, p3, p4));
+    }
+}
+
+template <typename T>
+static void unary_back_cuda(
+        const T * grad,
+        const T * x,
+        T * dst,
+        int64_t n,
+        ggml_unary_op op,
+        float p1,
+        float p2,
+        float p3,
+        float p4,
+        cudaStream_t stream) {
+    const int blocks = (n + CUDA_UNARY_BACK_BLOCK_SIZE - 1)/CUDA_UNARY_BACK_BLOCK_SIZE;
+    unary_back_kernel<<<blocks, CUDA_UNARY_BACK_BLOCK_SIZE, 0, stream>>>(
+        grad, x, dst, n, op, p1, p2, p3, p4);
+}
+
+void ggml_cuda_op_unary_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * grad = dst->src[0];
+    const ggml_tensor * src  = dst->src[1];
+
+    GGML_ASSERT(grad != nullptr && src != nullptr);
+    GGML_ASSERT(ggml_are_same_shape(grad, src));
+    GGML_ASSERT(ggml_are_same_shape(src, dst));
+    GGML_ASSERT(grad->type == src->type && src->type == dst->type);
+    GGML_ASSERT(ggml_is_contiguous(grad));
+    GGML_ASSERT(ggml_is_contiguous(src));
+
+    const ggml_unary_op op = (ggml_unary_op) ggml_get_op_params_i32(dst, 0);
+    const float p1 = ggml_get_op_params_f32(dst, 1);
+    const float p2 = ggml_get_op_params_f32(dst, 2);
+    const float p3 = ggml_get_op_params_f32(dst, 3);
+    const float p4 = ggml_get_op_params_f32(dst, 4);
+    const int64_t n = ggml_nelements(src);
+
+    if (src->type == GGML_TYPE_F16) {
+        unary_back_cuda(
+            (const half *) grad->data, (const half *) src->data, (half *) dst->data,
+            n, op, p1, p2, p3, p4, ctx.stream());
+    } else {
+        GGML_ASSERT(src->type == GGML_TYPE_F32);
+        unary_back_cuda(
+            (const float *) grad->data, (const float *) src->data, (float *) dst->data,
+            n, op, p1, p2, p3, p4, ctx.stream());
     }
 }

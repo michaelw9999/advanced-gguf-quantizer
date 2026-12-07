@@ -11,6 +11,7 @@
 #include <cinttypes>
 #include <map>
 #include <random>
+#include <string>
 #include <vector>
 
 struct ggml_opt_dataset {
@@ -69,6 +70,21 @@ struct ggml_opt_context {
     struct ggml_tensor *          opt_step_params = nullptr; // Stores output of get_opt_pars.
 
     enum ggml_opt_optimizer_type optimizer = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+    ggml_opt_external_optimizer_step external_validate = nullptr;
+    ggml_opt_external_optimizer_finish external_validate_finish = nullptr;
+    ggml_opt_external_optimizer_step external_step = nullptr;
+    void *                           external_step_ud = nullptr;
+    ggml_opt_external_optimizer_finish external_finish = nullptr;
+    ggml_opt_parameter_gradient_consumed parameter_gradient_consumed = nullptr;
+    ggml_param_gradient_consumer_t       parameter_gradient_consumer = nullptr;
+    ggml_param_gradient_finalizer_t      parameter_gradient_finalizer = nullptr;
+    void                               * parameter_gradient_consumer_ud = nullptr;
+    ggml_opt_external_optimizer_phase    external_phase = nullptr;
+    ggml_opt_graph_validator            graph_validator = nullptr;
+    void *                              graph_validator_ud = nullptr;
+    int32_t                             activation_checkpoint_interval = 0;
+    bool                                build_failed = false;
+    std::string                      last_error;
 };
 
 struct ggml_opt_result {
@@ -253,10 +269,102 @@ struct ggml_opt_params ggml_opt_default_params(
         /*loss_type       =*/ loss_type,
         /*build_type      =*/ GGML_OPT_BUILD_TYPE_OPT,
         /*opt_period      =*/ 1,
+        /*initial_optimizer_step=*/ 0,
         /*get_opt_pars    =*/ ggml_opt_get_default_optimizer_params,
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
+        /*external_validate       =*/ nullptr,
+        /*external_validate_finish=*/ nullptr,
+        /*external_step           =*/ nullptr,
+        /*external_step_ud        =*/ nullptr,
+        /*external_finish         =*/ nullptr,
+        /*parameter_gradient_consumed=*/ nullptr,
+        /*parameter_gradient_consumer=*/ nullptr,
+        /*parameter_gradient_finalizer=*/ nullptr,
+        /*parameter_gradient_consumer_ud=*/ nullptr,
+        /*external_phase=*/ nullptr,
+        /*graph_validator =*/ nullptr,
+        /*graph_validator_ud=*/ nullptr,
+        /*activation_checkpoint_interval=*/ 0,
     };
+}
+
+static bool checkpoint_layer_from_name(
+        const char * name,
+        int & layer,
+        int & priority) {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    const std::string value(name);
+    const size_t dash = value.rfind('-');
+    if (dash == std::string::npos || dash + 1 == value.size()) {
+        return false;
+    }
+    int parsed = 0;
+    for (size_t i = dash + 1; i < value.size(); ++i) {
+        if (value[i] < '0' || value[i] > '9') {
+            return false;
+        }
+        parsed = 10*parsed + (value[i] - '0');
+    }
+    const std::string base = value.substr(0, dash);
+    if (base == "l_out") {
+        priority = 100;
+    } else if (base.find("layer_out") != std::string::npos) {
+        priority = 90;
+    } else if (base.find("ffn_out") != std::string::npos) {
+        priority = 50;
+    } else {
+        priority = 1;
+    }
+    layer = parsed;
+    return true;
+}
+
+static std::vector<ggml_tensor *> select_activation_checkpoints(
+        ggml_cgraph * graph,
+        int32_t interval) {
+    std::vector<ggml_tensor *> result;
+    if (graph == nullptr || interval <= 0) {
+        return result;
+    }
+    std::map<int, std::pair<int, ggml_tensor *>> layer_candidates;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * node = graph->nodes[i];
+        if (node->op == GGML_OP_SET ||
+                node->op == GGML_OP_CPY ||
+                node->op == GGML_OP_SET_ROWS) {
+            result.push_back(node);
+        }
+        if ((node->flags & GGML_TENSOR_FLAG_PARAM) ||
+                ggml_nelements(node) <= 1) {
+            continue;
+        }
+        int layer = -1;
+        int priority = 0;
+        if (!checkpoint_layer_from_name(
+                ggml_get_name(node), layer, priority)) {
+            continue;
+        }
+        auto found = layer_candidates.find(layer);
+        if (found == layer_candidates.end() ||
+                priority >= found->second.first) {
+            layer_candidates[layer] = {priority, node};
+        }
+    }
+    if (!layer_candidates.empty()) {
+        const int last_layer = layer_candidates.rbegin()->first;
+        for (const auto & [layer, candidate] : layer_candidates) {
+            if ((layer + 1) % interval == 0 ||
+                    layer == last_layer) {
+                result.push_back(candidate.second);
+            }
+        }
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
 }
 
 static ggml_tensor * map_tensor(std::map<ggml_tensor *, ggml_tensor *> & tensor_map, ggml_context * ctx, ggml_tensor * tensor) {
@@ -412,6 +520,21 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
             opt_ctx->loss_per_datapoint = true;
             break;
         }
+        case GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_SPARSE: {
+            opt_ctx->labels = ggml_new_tensor_1d(
+                ctx_results, GGML_TYPE_I32, ggml_nrows(opt_ctx->outputs));
+            ggml_set_input(opt_ctx->labels);
+            ggml_set_name(opt_ctx->labels, "labels_sparse");
+            opt_ctx->loss = ggml_cross_entropy_loss_sparse(
+                ctx_results, opt_ctx->outputs, opt_ctx->labels);
+            ggml_set_name(opt_ctx->loss, "loss_cross_entropy_sparse");
+            if (opt_ctx->opt_period > 1) {
+                opt_ctx->loss = ggml_scale(ctx_results, opt_ctx->loss, 1.0f / opt_ctx->opt_period);
+                ggml_set_name(opt_ctx->loss, "loss_cross_entropy_sparse_scaled");
+            }
+            opt_ctx->loss_per_datapoint = true;
+            break;
+        }
         case GGML_OPT_LOSS_TYPE_MEAN_SQUARED_ERROR: {
             opt_ctx->labels = ggml_dup_tensor(ctx_results, opt_ctx->outputs);
             ggml_set_input(opt_ctx->labels);
@@ -432,6 +555,21 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
     ggml_set_output(opt_ctx->loss);
     ggml_set_loss(opt_ctx->loss);
     ggml_build_forward_expand(opt_ctx->gf, opt_ctx->loss);
+
+    if (opt_ctx->build_type != GGML_OPT_BUILD_TYPE_FORWARD && opt_ctx->graph_validator != nullptr) {
+        char error[1024] = {};
+        if (!opt_ctx->graph_validator(
+                opt_ctx->gf,
+                opt_ctx->graph_validator_ud,
+                error,
+                sizeof(error))) {
+            opt_ctx->last_error = error[0] != '\0'
+                ? error
+                : "training graph validation failed";
+            opt_ctx->build_failed = true;
+            return;
+        }
+    }
 
     if (opt_ctx->loss_type == GGML_OPT_LOSS_TYPE_CROSS_ENTROPY) {
         opt_ctx->pred = ggml_argmax(ctx_results, opt_ctx->outputs);
@@ -462,7 +600,14 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         opt_ctx->grad_accs.resize(n_nodes);
         for (int i = 0; i < n_nodes; ++i) {
             ggml_tensor * node = opt_ctx->gf->nodes[i];
-            if ((accumulate && (node->flags & GGML_TENSOR_FLAG_PARAM)) || (node->flags & GGML_TENSOR_FLAG_LOSS)) {
+            const bool parameter_consumed =
+                (node->flags & GGML_TENSOR_FLAG_PARAM) &&
+                opt_ctx->parameter_gradient_consumed != nullptr &&
+                opt_ctx->parameter_gradient_consumed(
+                    node, opt_ctx->parameter_gradient_consumer_ud);
+            if ((accumulate && (node->flags & GGML_TENSOR_FLAG_PARAM) &&
+                    !parameter_consumed) ||
+                    (node->flags & GGML_TENSOR_FLAG_LOSS)) {
                 opt_ctx->grad_accs[i] = ggml_new_tensor(opt_ctx->ctx_static, GGML_TYPE_F32, GGML_MAX_DIMS, node->ne);
             } else {
                 opt_ctx->grad_accs[i] = nullptr;
@@ -485,9 +630,47 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
         }
     }
 
-    // gb_grad == graph backward gradients, forward pass, then backward pass to calculate gradients.
-    opt_ctx->gb_grad = ggml_graph_dup(opt_ctx->ctx_compute, opt_ctx->gf, /*force_grads =*/ true);
-    ggml_build_backward_expand(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->grad_accs.data());
+    // gb_grad == graph backward gradients, forward pass, then backward pass
+    // to calculate gradients. With checkpointing, build the ordinary
+    // backward graph once and rewrite only its forward operands to
+    // rematerialized clones rooted at bounded layer checkpoints.
+    const std::vector<ggml_tensor *> checkpoints =
+        select_activation_checkpoints(
+            opt_ctx->gf,
+            opt_ctx->activation_checkpoint_interval);
+    if (!checkpoints.empty()) {
+        opt_ctx->gb_grad = ggml_new_graph_custom(
+            opt_ctx->ctx_compute,
+            opt_ctx->gf->size,
+            /*grads =*/ true);
+        ggml_cgraph * gb_tmp = ggml_new_graph_custom(
+            opt_ctx->ctx_compute,
+            opt_ctx->gf->size,
+            /*grads =*/ true);
+        ggml_build_backward_expand_checkpointed_ex(
+            opt_ctx->ctx_compute,
+            opt_ctx->gf,
+            opt_ctx->gb_grad,
+            gb_tmp,
+            opt_ctx->grad_accs.data(),
+            opt_ctx->parameter_gradient_consumer,
+            opt_ctx->parameter_gradient_finalizer,
+            opt_ctx->parameter_gradient_consumer_ud,
+            checkpoints.data(),
+            static_cast<int>(checkpoints.size()));
+    } else {
+        opt_ctx->gb_grad = ggml_graph_dup(
+            opt_ctx->ctx_compute,
+            opt_ctx->gf,
+            /*force_grads =*/ true);
+        ggml_build_backward_expand_ex(
+            opt_ctx->ctx_compute,
+            opt_ctx->gb_grad,
+            opt_ctx->grad_accs.data(),
+            opt_ctx->parameter_gradient_consumer,
+            opt_ctx->parameter_gradient_finalizer,
+            opt_ctx->parameter_gradient_consumer_ud);
+    }
 
     if (opt_ctx->buf_static) {
         if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_GRAD) {
@@ -502,6 +685,16 @@ static void ggml_opt_build(ggml_opt_context_t opt_ctx) {
 
     // gb_opt == graph backward optimize, forward pass, then backward pass to calculate gradients, then optimizer step.
     opt_ctx->gb_opt = ggml_graph_dup(opt_ctx->ctx_compute, opt_ctx->gb_grad, /*force_grads =*/ true);
+
+    if (optimizer == GGML_OPT_OPTIMIZER_TYPE_EXTERNAL) {
+        GGML_ASSERT(opt_ctx->external_step != nullptr);
+        if (!opt_ctx->buf_static) {
+            opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
+                opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+            ggml_graph_reset(opt_ctx->gb_opt);
+        }
+        return;
+    }
 
     opt_ctx->opt_step_params = ggml_new_tensor_1d(opt_ctx->ctx_cpu, GGML_TYPE_F32, need_momenta ? 7 : 2);
     ggml_tensor * adamw_params = opt_ctx->opt_step_params;
@@ -556,11 +749,31 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     result->inputs           = params.inputs;
     result->outputs          = params.outputs;
     result->opt_period       = params.opt_period;
+    result->iter             = params.initial_optimizer_step + 1;
     result->get_opt_pars     = params.get_opt_pars;
     result->get_opt_pars_ud  = params.get_opt_pars_ud;
     result->optimizer        = params.optimizer;
+    result->external_validate        = params.external_validate;
+    result->external_validate_finish = params.external_validate_finish;
+    result->external_step            = params.external_step;
+    result->external_step_ud         = params.external_step_ud;
+    result->external_finish          = params.external_finish;
+    result->parameter_gradient_consumed =
+        params.parameter_gradient_consumed;
+    result->parameter_gradient_consumer =
+        params.parameter_gradient_consumer;
+    result->parameter_gradient_finalizer =
+        params.parameter_gradient_finalizer;
+    result->parameter_gradient_consumer_ud =
+        params.parameter_gradient_consumer_ud;
+    result->external_phase = params.external_phase;
+    result->graph_validator  = params.graph_validator;
+    result->graph_validator_ud = params.graph_validator_ud;
+    result->activation_checkpoint_interval =
+        params.activation_checkpoint_interval;
 
     GGML_ASSERT(result->opt_period >= 1);
+    GGML_ASSERT(params.initial_optimizer_step >= 0);
 
     result->static_graphs = result->ctx_compute;
 
@@ -690,6 +903,19 @@ void ggml_opt_result_loss(ggml_opt_result_t result, double * loss, double * unc)
     *unc = result->loss_per_datapoint ? sqrt(var_sum / (nbatches - 1)) : sqrt(var_sum * nbatches/(nbatches - 1));
 }
 
+bool ggml_opt_result_last_loss(
+        ggml_opt_result_t result,
+        double * loss) {
+    if (result == nullptr || loss == nullptr || result->loss.empty()) {
+        return false;
+    }
+    const float latest = result->loss.back();
+    *loss = result->loss_per_datapoint
+        ? double(latest)*result->opt_period
+        : double(latest);
+    return true;
+}
+
 void ggml_opt_result_pred(ggml_opt_result_t result, int32_t * pred) {
     for (size_t i = 0; i < result->pred.size(); ++i) {
         pred[i] = result->pred[i];
@@ -724,6 +950,10 @@ void ggml_opt_prepare_alloc(
 
 void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
     GGML_ASSERT(!opt_ctx->eval_ready);
+    if (opt_ctx->build_failed) {
+        opt_ctx->eval_ready = true;
+        return;
+    }
     if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_OPT && opt_ctx->opt_period > 1 && opt_ctx->opt_i == 0) {
         ggml_graph_reset(opt_ctx->gb_grad);
     }
@@ -735,7 +965,13 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
     }
 
     if (!opt_ctx->static_graphs) {
+        opt_ctx->build_failed = false;
+        opt_ctx->last_error.clear();
         ggml_opt_build(opt_ctx);
+        if (opt_ctx->build_failed) {
+            opt_ctx->eval_ready = true;
+            return;
+        }
     }
 
     struct ggml_cgraph * graph = nullptr;
@@ -779,10 +1015,18 @@ void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
     opt_ctx->eval_ready = true;
 }
 
-void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
+bool ggml_opt_eval_status(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
     GGML_ASSERT(opt_ctx->eval_ready);
+    if (opt_ctx->build_failed) {
+        opt_ctx->eval_ready = false;
+        return false;
+    }
+    opt_ctx->last_error.clear();
     if (opt_ctx->allocated_graph == opt_ctx->gb_opt) {
-        const ggml_opt_optimizer_params & opt_pars = opt_ctx->get_opt_pars(opt_ctx->get_opt_pars_ud);
+        const ggml_opt_optimizer_params opt_pars =
+            opt_ctx->optimizer == GGML_OPT_OPTIMIZER_TYPE_EXTERNAL
+                ? ggml_opt_optimizer_params{}
+                : opt_ctx->get_opt_pars(opt_ctx->get_opt_pars_ud);
 
         switch (opt_ctx->optimizer) {
             case GGML_OPT_OPTIMIZER_TYPE_ADAMW: {
@@ -816,14 +1060,156 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
                 sgd[0] = opt_pars.sgd.alpha;
                 sgd[1] = opt_pars.sgd.wd;
             } break;
+            case GGML_OPT_OPTIMIZER_TYPE_EXTERNAL:
+                break;
             default:
                 GGML_ABORT("fatal error");
         }
     }
 
-    ggml_backend_sched_graph_compute(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy);
-    opt_ctx->iter += opt_ctx->allocated_graph == opt_ctx->gb_opt;
-    opt_ctx->opt_i = (opt_ctx->opt_i + 1) % opt_ctx->opt_period;
+    const bool fused_external =
+        opt_ctx->allocated_graph == opt_ctx->gb_opt &&
+        opt_ctx->optimizer == GGML_OPT_OPTIMIZER_TYPE_EXTERNAL &&
+        opt_ctx->parameter_gradient_consumer != nullptr &&
+        opt_ctx->parameter_gradient_finalizer != nullptr &&
+        opt_ctx->external_phase != nullptr;
+    const auto begin_external_phase = [&](enum ggml_opt_external_phase phase) {
+        char error[512] = {};
+        if (!opt_ctx->external_phase(
+                opt_ctx->iter,
+                phase,
+                opt_ctx->external_step_ud,
+                error,
+                sizeof(error))) {
+            opt_ctx->last_error = error[0] != '\0'
+                ? error
+                : "external fused optimizer phase initialization failed";
+            opt_ctx->eval_ready = false;
+            return false;
+        }
+        return true;
+    };
+    if (fused_external &&
+            !begin_external_phase(GGML_OPT_EXTERNAL_PHASE_VALIDATE)) {
+        return false;
+    }
+
+    ggml_backend_sched_graph_compute(
+        opt_ctx->backend_sched, opt_ctx->allocated_graph_copy);
+
+    if (opt_ctx->allocated_graph == opt_ctx->gb_opt &&
+            opt_ctx->optimizer == GGML_OPT_OPTIMIZER_TYPE_EXTERNAL) {
+        GGML_ASSERT(opt_ctx->external_step != nullptr);
+        if (opt_ctx->external_validate != nullptr) {
+            if (!fused_external) {
+                for (int i = opt_ctx->gb_opt->n_nodes - 1; i >= 0; --i) {
+                    ggml_tensor * param = opt_ctx->gb_opt->nodes[i];
+                    if ((param->flags & GGML_TENSOR_FLAG_PARAM) == 0) {
+                        continue;
+                    }
+                    ggml_tensor * grad = ggml_graph_get_grad_acc(opt_ctx->gb_opt, param);
+                    if (grad == nullptr) {
+                        grad = ggml_graph_get_grad(opt_ctx->gb_opt, param);
+                    }
+                    if (grad == nullptr) {
+                        continue;
+                    }
+                    char error[512] = {};
+                    if (!opt_ctx->external_validate(
+                            param,
+                            grad,
+                            opt_ctx->iter,
+                            opt_ctx->external_step_ud,
+                            error,
+                            sizeof(error))) {
+                        opt_ctx->last_error = error[0] != '\0'
+                            ? error
+                            : std::string("external optimizer rejected gradient for ") + param->name;
+                        opt_ctx->eval_ready = false;
+                        return false;
+                    }
+                }
+            }
+            if (opt_ctx->external_validate_finish != nullptr) {
+                char error[512] = {};
+                if (!opt_ctx->external_validate_finish(
+                        opt_ctx->iter,
+                        opt_ctx->external_step_ud,
+                        error,
+                        sizeof(error))) {
+                    opt_ctx->last_error = error[0] != '\0'
+                        ? error
+                        : "external optimizer gradient validation failed";
+                    if (opt_ctx->loss != nullptr &&
+                            ggml_is_scalar(opt_ctx->loss) &&
+                            opt_ctx->loss->type == GGML_TYPE_F32) {
+                        float loss = 0.0f;
+                        ggml_backend_tensor_get(
+                            opt_ctx->loss,
+                            &loss,
+                            0,
+                            sizeof(loss));
+                        opt_ctx->last_error +=
+                            " [loss=" + std::to_string(loss) + "]";
+                    }
+                    opt_ctx->eval_ready = false;
+                    return false;
+                }
+            }
+        }
+        for (int i = opt_ctx->gb_opt->n_nodes - 1; i >= 0; --i) {
+            ggml_tensor * param = opt_ctx->gb_opt->nodes[i];
+            if ((param->flags & GGML_TENSOR_FLAG_PARAM) == 0) {
+                continue;
+            }
+            ggml_tensor * grad = ggml_graph_get_grad_acc(opt_ctx->gb_opt, param);
+            if (grad == nullptr) {
+                grad = ggml_graph_get_grad(opt_ctx->gb_opt, param);
+            }
+            if (grad == nullptr) {
+                continue;
+            }
+            char error[512] = {};
+            if (!opt_ctx->external_step(
+                    param,
+                    grad,
+                    opt_ctx->iter,
+                    opt_ctx->external_step_ud,
+                    error,
+                    sizeof(error))) {
+                opt_ctx->last_error = error[0] != '\0'
+                    ? error
+                    : std::string("external optimizer rejected parameter ") + param->name;
+                opt_ctx->eval_ready = false;
+                return false;
+            }
+        }
+        if (opt_ctx->external_finish != nullptr) {
+            char error[512] = {};
+            if (!opt_ctx->external_finish(
+                    opt_ctx->iter,
+                    opt_ctx->external_step_ud,
+                    error,
+                    sizeof(error))) {
+                opt_ctx->last_error = error[0] != '\0'
+                    ? error
+                    : "external optimizer finish callback failed";
+                opt_ctx->eval_ready = false;
+                return false;
+            }
+        }
+    }
+
+    const bool optimizer_step =
+        opt_ctx->allocated_graph == opt_ctx->gb_opt;
+    const bool backward_batch =
+        optimizer_step ||
+        opt_ctx->allocated_graph == opt_ctx->gb_grad;
+    opt_ctx->iter += optimizer_step;
+    if (backward_batch) {
+        opt_ctx->opt_i =
+            (opt_ctx->opt_i + 1) % opt_ctx->opt_period;
+    }
 
     if (!opt_ctx->static_graphs) {
         opt_ctx->gf                   = nullptr;
@@ -836,7 +1222,7 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
     opt_ctx->eval_ready = false;
 
     if (!result) {
-        return;
+        return true;
     }
 
     if (result->ndata == 0) {
@@ -866,7 +1252,7 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
 
     if (!opt_ctx->ncorrect || result->ncorrect < 0) {
         result->ncorrect = -1;
-        return;
+        return true;
     }
 
     GGML_ASSERT(ggml_is_scalar(opt_ctx->ncorrect));
@@ -874,6 +1260,15 @@ void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
     int64_t ncorrect;
     ggml_backend_tensor_get(opt_ctx->ncorrect, &ncorrect, 0, ggml_nbytes(opt_ctx->ncorrect));
     result->ncorrect += ncorrect;
+    return true;
+}
+
+void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result) {
+    GGML_ASSERT(ggml_opt_eval_status(opt_ctx, result));
+}
+
+const char * ggml_opt_last_error(ggml_opt_context_t opt_ctx) {
+    return opt_ctx != nullptr ? opt_ctx->last_error.c_str() : "null optimizer context";
 }
 
 // ====== High-Level Functions ======
@@ -1088,6 +1483,8 @@ GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type o) {
             return "adamw";
         case GGML_OPT_OPTIMIZER_TYPE_SGD:
             return "sgd";
+        case GGML_OPT_OPTIMIZER_TYPE_EXTERNAL:
+            return "external";
         default:
             return "undefined";
     };

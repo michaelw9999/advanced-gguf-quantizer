@@ -3,9 +3,9 @@
 Public operating guide for AI agents and automated coding assistants working in
 `advanced-gguf-quantizer`.
 
-This repository is a llama.cpp-derived GGUF quantization toolkit focused on
-NVFP4, MXFP6_E2M3, mixed NVFP4/MXFP6 models, calibration, evaluation,
-repair/edit workflows, and release-quality artifacts.
+This repository is a llama.cpp-derived GGUF quantization toolkit
+focused on NVFP4, standard GGML quants, MXFP6_E2M3 quantization, calibration,
+evaluation, repair/edit workflows, and release-quality artifacts.
 
 ## Read First
 

@@ -40,18 +40,18 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
     const uint32_t q_odd  = (q4 >> 4);
 
     // Perform lookups in the lower half of the table (indices 0-7).
-    uint32_t v_even_low = __builtin_amdgcn_perm(values[1], values[0], q_even & 0x07070707);
-    uint32_t v_odd_low = __builtin_amdgcn_perm(values[1], values[0], q_odd & 0x07070707);
+    uint32_t v_even_low = ggml_hip_perm(values[1], values[0], q_even & 0x07070707);
+    uint32_t v_odd_low  = ggml_hip_perm(values[1], values[0], q_odd & 0x07070707);
 
     // Perform lookups in the upper half of the table (indices 8-15).
-    uint32_t v_even_high = __builtin_amdgcn_perm(values[3], values[2], q_even & 0x07070707);
-    uint32_t v_odd_high = __builtin_amdgcn_perm(values[3], values[2], q_odd & 0x07070707);
+    uint32_t v_even_high = ggml_hip_perm(values[3], values[2], q_even & 0x07070707);
+    uint32_t v_odd_high  = ggml_hip_perm(values[3], values[2], q_odd & 0x07070707);
 
     // Select between the low and high results based on the MSB of each index nibble.
     uint32_t mask_even = 0x03020100 | ((q_even & 0x08080808) >> 1);
-    uint32_t res_x = __builtin_amdgcn_perm(v_even_high, v_even_low, mask_even);
+    uint32_t res_x     = ggml_hip_perm(v_even_high, v_even_low, mask_even);
     uint32_t mask_odd = 0x03020100 | ((q_odd & 0x08080808) >> 1);
-    uint32_t res_y = __builtin_amdgcn_perm(v_odd_high, v_odd_low, mask_odd);
+    uint32_t res_y     = ggml_hip_perm(v_odd_high, v_odd_low, mask_odd);
 
     return make_int2(res_x, res_y);
 #elif !defined(GGML_USE_MUSA)
@@ -108,6 +108,9 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 
 #define VDR_Q1_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q1_0_Q8_1_MMQ  4  // Q1_0 has 128 bits (4 ints) per block
+
+#define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
+#define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
@@ -326,38 +329,40 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 }
 
 #define VDR_MXFP8_Q8_1_MMVQ 4
-#define VDR_MXFP8_Q8_1_MMQ  8
 
 static __device__ __forceinline__ float vec_dot_mxfp8_q8_1(
-        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
-        const int & kbx, const int & iqs) {
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
     const block_mxfp8 * bq8x = (const block_mxfp8 *) vbq + kbx;
     const int frag = iqs >> 3;
     const int word = iqs & 7;
     float sumf = 0.0f;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP8_Q8_1_MMVQ; ++l) {
-        const uint32_t x4 = ggml_cuda_e4m3x4_clear_nan(get_int_b4(bq8x->qs[frag], word + l));
+        const uint32_t x4 = get_int_b4(bq8x->qs[frag], word + l);
         const uint32_t y4 = get_int_b4(bq8_1[frag].qs, word + l);
-        const float2 x_lo = ggml_cuda_e4m3x2_to_fp32x2(x4);
-        const float2 x_hi = ggml_cuda_e4m3x2_to_fp32x2(x4 >> 16);
-        const float y0 = float((int8_t) (y4 >>  0));
-        const float y1 = float((int8_t) (y4 >>  8));
-        const float y2 = float((int8_t) (y4 >> 16));
-        const float y3 = float((int8_t) (y4 >> 24));
-        sumf += x_lo.x * y0 + x_lo.y * y1 + x_hi.x * y2 + x_hi.y * y3;
+        const float2 x01 = ggml_cuda_e4m3x2_to_fp32x2(x4);
+        const float2 x23 = ggml_cuda_e4m3x2_to_fp32x2(x4 >> 16);
+        sumf += x01.x * float(int8_t(y4      ));
+        sumf += x01.y * float(int8_t(y4 >>  8));
+        sumf += x23.x * float(int8_t(y4 >> 16));
+        sumf += x23.y * float(int8_t(y4 >> 24));
     }
 
-    const float d = ggml_cuda_e8m0_to_fp32(bq8x->e[frag]) *
-        __low2float(bq8_1[frag].ds);
-    return d * sumf;
+    const uint8_t e = bq8x->e[frag];
+    const float dy = __low2float(bq8_1[frag].ds) * (e == 0 ? 0.5f : 1.0f);
+    const float de = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
+    return (sumf * dy) * de;
 }
 
-static __device__ __forceinline__ int mxfp6_e2m3_pack4_i8x8(const uint32_t packed4) {
-    const uint32_t c0 = (packed4 >>  0) & 0x3f;
-    const uint32_t c1 = (packed4 >>  8) & 0x3f;
-    const uint32_t c2 = (packed4 >> 16) & 0x3f;
-    const uint32_t c3 = (packed4 >> 24) & 0x3f;
+#define VDR_NVFP4_Q8_1_MMVQ 4
+#define VDR_NVFP4_Q8_1_MMQ  8
+
+static __device__ __forceinline__ int mxfp6_e2m3_dp4a_operand(const uint32_t codes) {
+    const uint32_t c0 = (codes >>  0) & 0x3f;
+    const uint32_t c1 = (codes >>  8) & 0x3f;
+    const uint32_t c2 = (codes >> 16) & 0x3f;
+    const uint32_t c3 = (codes >> 24) & 0x3f;
 
     return
         ((uint32_t)(uint8_t) kvalues_mxfp6_e2m3[c0]      ) |
@@ -370,30 +375,34 @@ static __device__ __forceinline__ int mxfp6_e2m3_pack4_i8x8(const uint32_t packe
 #define VDR_MXFP6_E2M3_Q8_1_MMQ  8
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
-static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1_bw(
+static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs,
     const uint32_t channel_x) {
 
-    static_assert(VDR_MXFP6_E2M3_Q8_1_MMVQ <= 8, "MXFP6_E2M3 MMVQ VDR must stay within one K32 scale fragment.");
+    static_assert(VDR_MXFP6_E2M3_Q8_1_MMVQ <= 8, "MXFP6_E2M3 MMVQ VDR must stay within one scale fragment.");
 
     const uint32_t packed_kbx = (uint32_t) kbx;
     const int row_in_tile = packed_kbx >> 28;
     const uint32_t block_rel = packed_kbx & 0x0FFFFFFFu;
-    const tile_mxfp6_e2m3_blackwell_tensor * tensor = (const tile_mxfp6_e2m3_blackwell_tensor *) vbq;
-    const tile_mxfp6_e2m3_blackwell & tile = tensor->tiles[block_rel];
-    const float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
+    const tensor_mxfp6 * tensor = (const tensor_mxfp6 *) vbq;
+    const tile_mxfp6_frag & frag_block =
+        ((const tile_mxfp6_frag *) ((const char *) tensor + MXFP6_HEADER_OFFSET))[block_rel];
+    float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
+    tensor_scale = tensor_scale > 0.0f ? tensor_scale : 1.0f;
 
     const int frag = iqs >> 3;
     const int word0 = iqs & 7;
     const block_q8_1 * bq8 = bq8_1 + frag;
-    const float d = tensor_scale * ggml_cuda_e8m0_to_fp32(ggml_cuda_mxfp6_e2m3_bw_tile_scale(tile, row_in_tile, frag)) *
+    const uint8_t scale_code = frag_block.scale[((row_in_tile & 7) * 4) + (row_in_tile >> 3)];
+    const float d = tensor_scale * ggml_cuda_e8m0_to_fp32(scale_code) *
         __low2float(bq8->ds) * (1.0f / 8.0f);
     float sum = 0.0f;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP6_E2M3_Q8_1_MMVQ; ++l) {
         const int word  = word0 + l;
 
-        const int x4 = mxfp6_e2m3_pack4_i8x8(ggml_cuda_mxfp6_e2m3_bw_tile_q_word(tile, row_in_tile, frag, word));
+        const int x4 = mxfp6_e2m3_dp4a_operand(
+            ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(frag_block, row_in_tile, word));
         const int y4 = get_int_b4(bq8->qs, word);
 
         const int sumi = ggml_cuda_dp4a(x4, y4, 0);
@@ -402,134 +411,7 @@ static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1_bw(
 
     return sum;
 }
-
 #endif // defined(BLACKWELL_MMA_AVAILABLE)
-
-#define VDR_FP8_Q8_1_MMVQ 4
-#define VDR_FP8_Q8_1_MMQ  8
-
-static __device__ __forceinline__ int64_t fp8_dot4_i32_x512(const uint32_t x4, const uint32_t y4) {
-    int64_t sumi = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint8_t xcode = (x4 >> (8 * i)) & 0xFF;
-        const uint8_t ycode = (y4 >> (8 * i)) & 0xFF;
-        sumi += (int64_t) ggml_cuda_e4m3_to_i32_x512(xcode) * (int64_t) ggml_cuda_e4m3_to_i32_x512(ycode);
-    }
-    return sumi;
-}
-
-static __device__ __forceinline__ int64_t mxfp6_e2m3_fp8_dot4_i32_x4096(const uint32_t x6_4, const uint32_t y8_4) {
-    const int x4 = mxfp6_e2m3_pack4_i8x8(x6_4);
-    int64_t sumi = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int8_t  xv = (int8_t)  ((x4   >> (8 * i)) & 0xFF);
-        const uint8_t yc = (uint8_t) ((y8_4 >> (8 * i)) & 0xFF);
-        sumi += (int64_t) xv * (int64_t) ggml_cuda_e4m3_to_i32_x512(yc);
-    }
-    return sumi;
-}
-
-static __device__ __forceinline__ float vec_dot_fp8_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
-
-    const block_fp8 * bq8x = (const block_fp8 *) vbq + kbx;
-
-    float sum = 0.0f;
-#pragma unroll
-    for (int l = 0; l < VDR_FP8_Q8_1_MMVQ; ++l) {
-        const int qword = iqs + l;
-        const int frag  = qword >> 3;
-        const int word  = qword & 7;
-
-        const uint32_t x4 = ggml_cuda_fp8_get4_u8containers(*bq8x, frag, word);
-        const uint32_t y4 = get_int_b4(bq8_1[frag].qs, word);
-        int64_t sumi = 0;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t xcode = (x4 >> (8 * i)) & 0xFF;
-            const int8_t yq = (int8_t) ((y4 >> (8 * i)) & 0xFF);
-            sumi += (int64_t) ggml_cuda_e4m3_to_i32_x512(xcode) * (int64_t) yq;
-        }
-
-        const float d = ggml_cuda_e8m0_to_fp32(bq8x->e[frag]) * __low2float(bq8_1[frag].ds) * (1.0f / 512.0f);
-        sum += d * float(sumi);
-    }
-
-    return sum;
-}
-
-static __device__ __forceinline__ float vec_dot_fp8_fp8_mmvq(
-    const void * __restrict__ vbq, const block_fp8 * __restrict__ bfp8, const int & kbx, const int & iqs) {
-
-    const block_fp8 * bq8x = (const block_fp8 *) vbq + kbx;
-    const block_fp8 * bq8y = bfp8 + kbx;
-
-    float sum = 0.0f;
-#pragma unroll
-    for (int l = 0; l < VDR_FP8_Q8_1_MMVQ; ++l) {
-        const int qword = iqs + l;
-        const int frag  = qword >> 3;
-        const int word  = qword & 7;
-
-        const uint32_t x4 = ggml_cuda_fp8_get4_u8containers(*bq8x, frag, word);
-        const uint32_t y4 = ggml_cuda_fp8_get4_u8containers(*bq8y, frag, word);
-        float sumf = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const uint8_t xcode = (x4 >> (8 * i)) & 0xFF;
-            const uint8_t ycode = (y4 >> (8 * i)) & 0xFF;
-            sumf += ggml_cuda_e4m3_to_fp32(xcode) * ggml_cuda_e4m3_to_fp32(ycode);
-        }
-        const float d = ggml_cuda_e8m0_to_fp32(bq8x->e[frag]) * ggml_cuda_e8m0_to_fp32(bq8y->e[frag]);
-        sum += d * sumf;
-    }
-
-    return sum;
-}
-
-#if defined(BLACKWELL_MMA_AVAILABLE)
-static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_fp8_mmvq_bw(
-    const void * __restrict__ vbq, const block_fp8 * __restrict__ bfp8, const int & kbx, const int & iqs,
-    const uint32_t channel_x, const int y_frag) {
-
-    const uint32_t packed_kbx = (uint32_t) kbx;
-    const int row_in_tile = packed_kbx >> 28;
-    const uint32_t block_rel = packed_kbx & 0x0FFFFFFFu;
-    const tile_mxfp6_e2m3_blackwell_tensor * tensor = (const tile_mxfp6_e2m3_blackwell_tensor *) vbq;
-    const tile_mxfp6_e2m3_blackwell & tile = tensor->tiles[block_rel];
-    const float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
-
-    float sum = 0.0f;
-#pragma unroll
-    for (int l = 0; l < VDR_MXFP6_E2M3_Q8_1_MMVQ; ++l) {
-        const int qword = iqs + l;
-        const int frag  = qword >> 3;
-        const int word  = qword & 7;
-
-        const uint32_t x4 = ggml_cuda_mxfp6_e2m3_bw_tile_q_word(tile, row_in_tile, frag, word);
-        const uint32_t y4 = ggml_cuda_fp8_get4_u8containers(*bfp8, y_frag, word);
-        const float d = tensor_scale * ggml_cuda_e8m0_to_fp32(ggml_cuda_mxfp6_e2m3_bw_tile_scale(tile, row_in_tile, frag)) *
-            ggml_cuda_e8m0_to_fp32(bfp8->e[y_frag]) * (1.0f / (8.0f * 512.0f));
-        sum += d * float(mxfp6_e2m3_fp8_dot4_i32_x4096(x4, y4));
-    }
-
-    return sum;
-}
-#endif // defined(BLACKWELL_MMA_AVAILABLE)
-
-static __device__ __forceinline__ uint32_t nvfp4_pack4_i8_packed8(const uint32_t packed8, const int off4) {
-    return
-        ((uint32_t)(uint8_t) kvalues_mxfp4[(packed8 >> (4*(off4 + 0))) & 0x0F]      ) |
-        ((uint32_t)(uint8_t) kvalues_mxfp4[(packed8 >> (4*(off4 + 1))) & 0x0F] <<  8) |
-        ((uint32_t)(uint8_t) kvalues_mxfp4[(packed8 >> (4*(off4 + 2))) & 0x0F] << 16) |
-        ((uint32_t)(uint8_t) kvalues_mxfp4[(packed8 >> (4*(off4 + 3))) & 0x0F] << 24);
-}
-
-#define VDR_NVFP4_Q8_1_MMVQ 2
-#define VDR_NVFP4_Q8_1_MMQ  8
-#define VDR_NVFP4_NVFP4_MMQ 4
 
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const void * __restrict__ vbq,
@@ -560,71 +442,12 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 
     return sum;
 }
-
-#if defined(BLACKWELL_MMA_AVAILABLE)
-static __device__ __forceinline__ int get_int_from_table_16_contiguous4(const uint32_t q4, const int8_t * table) {
-    const uint32_t * table32 = (const uint32_t *) table;
-    const uint32_t low  = __byte_perm(table32[0], table32[1], q4);
-    const uint32_t high = __byte_perm(table32[2], table32[3], q4);
-    return __byte_perm(low, high, 0x3210u | ((q4 & 0x8888u) >> 1));
-}
-
-static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_bw(
-                                        const void * __restrict__ vbq,
-                                        const block_q8_1 * __restrict__ bq8_1,
-                                        const int32_t & kbx,
-                                        const int32_t & iqs,
-                                        const uint32_t channel_x) {
-    const uint32_t packed_kbx = (uint32_t) kbx;
-    const int row_in_tile = packed_kbx >> 28;
-    const int frag = (packed_kbx >> 24) & 0x0F;
-    const int block_rel = packed_kbx & 0x00FFFFFF;
-    const block_nvfp4_blackwell_tensor * tensor = (const block_nvfp4_blackwell_tensor *) vbq;
-    const block_nvfp4_blackwell & tile = tensor->tiles[block_rel];
-    const block_nvfp4_blackwell_frag & frag_tile = tile.tiles[frag];
-    const int lane_base = (row_in_tile & 7) * 4;
-    const int reg_base  = row_in_tile >> 3;
-    const uint32_t scale_word = frag_tile.scales_u32[lane_base + reg_base];
-    const float tensor_scale = tensor->weight_scales ? tensor->weight_scales[channel_x] : tensor->weight_scale;
-
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
-        const int32_t iqs0 = iqs + 2*i;
-        const int32_t is = iqs0 >> 1;
-        const int32_t sub = is & 3;
-        const int lane = lane_base + 2*(sub & 1);
-        const int reg  = reg_base + 2*(sub >> 1);
-        const uint32_t q_lo = frag_tile.regs[lane + 0][reg];
-        const uint32_t q_hi = frag_tile.regs[lane + 1][reg];
-        const int x0 = get_int_from_table_16_contiguous4(q_lo & 0xFFFFu, kvalues_mxfp4);
-        const int x1 = get_int_from_table_16_contiguous4(q_lo >> 16, kvalues_mxfp4);
-        const int x2 = get_int_from_table_16_contiguous4(q_hi & 0xFFFFu, kvalues_mxfp4);
-        const int x3 = get_int_from_table_16_contiguous4(q_hi >> 16, kvalues_mxfp4);
-        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
-        const int32_t i8 = ((is & 1) << 2);
-
-        int sumi = ggml_cuda_dp4a(x0, get_int_b4(bq8->qs, i8 + 0), 0);
-        sumi = ggml_cuda_dp4a(x2, get_int_b4(bq8->qs, i8 + 2), sumi);
-        sumi = ggml_cuda_dp4a(x1, get_int_b4(bq8->qs, i8 + 1), sumi);
-        sumi = ggml_cuda_dp4a(x3, get_int_b4(bq8->qs, i8 + 3), sumi);
-
-        const float d = tensor_scale *
-            ggml_cuda_nvfp4_scale_to_fp32_half((scale_word >> (8*sub)) & 0xFF) *
-            __low2float(bq8->ds);
-        sum += d * float(sumi);
-    }
-
-    return sum;
-}
-#endif // defined(BLACKWELL_MMA_AVAILABLE)
-
-#define VDR_Q2_K_Q8_1_MMVQ 1
+#define VDR_Q2_K_Q8_1_MMVQ 2
 #define VDR_Q2_K_Q8_1_MMQ  4
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
-    const int & v, const int * __restrict__ u, const uint8_t * __restrict__ scales,
+    const int * __restrict__ v, const int * __restrict__ u, const int * __restrict__ scales,
     const half2 & dm2, const float * __restrict__ d8) {
 
     float sumf_d = 0.0f;
@@ -632,17 +455,20 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
 
 #pragma unroll
     for (int i = 0; i < QR2_K; ++i) {
-        const int sc = scales[2*i];
+        const int sc = scales[i/2] >> (16*(i%2));
 
-        const int vi = (v >> (2*i)) & 0x03030303;
+        int sumi_d = 0;
+        int sumi_m = 0;
+#pragma unroll
+        for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
+            const int vi = (v[j] >> (2*i)) & 0x03030303;
 
-        sumf_d += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * (sc & 0xF)); // SIMD dot product
+            sumi_d = ggml_cuda_dp4a(vi,         u[VDR_Q2_K_Q8_1_MMVQ*i + j], sumi_d); // SIMD dot product
+            sumi_m = ggml_cuda_dp4a(0x01010101, u[VDR_Q2_K_Q8_1_MMVQ*i + j], sumi_m); // sum of q8_1 values
+        }
 
-        // fill int with 4x m
-        int m = sc >> 4;
-        m |= m <<  8;
-        m |= m << 16;
-        sumf_m += d8[i] * ggml_cuda_dp4a(m, u[i], 0); // multiply constant q2_K part with sum of q8_1 values
+        sumf_d += d8[i] * (sumi_d * (sc & 0xF));
+        sumf_m += d8[i] * (sumi_m * ((sc >> 4) & 0xF)); // multiply constant q2_K part with sum of q8_1 values
     }
 
     const float2 dm2f = __half22float2(dm2);
@@ -702,37 +528,35 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
     return sumf + d8*sumf_d8;
 }
 
-#define VDR_Q3_K_Q8_1_MMVQ 1
+#define VDR_Q3_K_Q8_1_MMVQ 2
 #define VDR_Q3_K_Q8_1_MMQ  2
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
-    const int & vl, const int & vh, const int * __restrict__ u, const uint8_t * __restrict__ scales,
-    const int & scale_offset, const float & d3, const float * __restrict__ d8) {
+    const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const int * __restrict__ scales,
+    const float & d3, const float * __restrict__ d8) {
 
     float sumf = 0.0f;
 
 #pragma unroll
     for (int i = 0; i < QR3_K; ++i) {
-        const int isc = scale_offset + 2*i;
+        // 4 low bits from scales[0..7], 2 high bits from scales[8..11]
+        const int sc_low  = (scales[i/2] >> (16*(i%2))) & 0x0F;
+        const int sc_high = (scales[2] >> (16*(i%2) + 2*(i/2))) & 0x03;
+        const int sc = (sc_low | (sc_high << 4)) - 32;
 
-        const int isc_low = isc % (QK_K/32);
-        const int sc_shift_low = 4 * (isc / (QK_K/32));
-        const int sc_low  = (scales[isc_low] >> sc_shift_low) & 0xF;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+            const int vil = (vl[j] >> (2*i)) & 0x03030303;
+            const int vih = ((vh[j] >> i) << 2) & 0x04040404;
 
-        const int isc_high = isc % (QK_K/64);
-        const int sc_shift_high = 2 * (isc / (QK_K/64));
-        const int sc_high = ((scales[(QK_K/32) + isc_high] >> sc_shift_high) & 3) << 4;
+            // (vil | vih) - 4 for each byte, the - 4 is done by the second dp4a
+            sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
+            sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
+        }
 
-        const int sc = (sc_low | sc_high) - 32;
-
-        const int vil = (vl >> (2*i)) & 0x03030303;
-
-        const int vih = ((vh >> i) << 2) & 0x04040404;
-
-        const int vi = __vsubss4(vil, vih);
-
-        sumf += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * (sumi * sc);
     }
 
     return d3 * sumf;
@@ -879,12 +703,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
     return dm4f.x*sumf_d - dm4f.y*sumf_m;
 }
 
-#define VDR_Q6_K_Q8_1_MMVQ 1
+#define VDR_Q6_K_Q8_1_MMVQ 2
 #define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
-    const int & vl, const int & vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
+    const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
     const float & d, const float * __restrict__ d8) {
 
     float sumf = 0.0f;
@@ -893,13 +717,18 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     for (int i = 0; i < QR6_K; ++i) {
         const int sc = scales[4*i];
 
-        const int vil = (vl >> (4*i)) & 0x0F0F0F0F;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
+            const int vih = ((vh[j] >> (4*i)) << 4) & 0x30303030;
 
-        const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
+            // (vil | vih) - 32 for each byte, the - 32 is done by the second dp4a
+            sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
+            sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
+        }
 
-        const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
-
-        sumf += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * (sumi * sc);
     }
 
     return d*sumf;
@@ -943,40 +772,111 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     // Q8_1: 32 elements per block with individual scales
     // iqs selects which of the 4 chunks of 32 elements to process (0-3)
 
-    const float d1 = bq1_0->d;
+    const float     d1 = bq1_0->d;
+    const int16_t * qs = (const int16_t *) bq1_0->qs + iqs * 2;
 
     // Process only the chunk specified by iqs
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
 
-    // Load 32 bits (4 bytes) for this chunk from Q1_0
-    const int offset = iqs * 4;
-    const int v = bq1_0->qs[offset + 0] | (bq1_0->qs[offset + 1] << 8) |
-                  (bq1_0->qs[offset + 2] << 16) | (bq1_0->qs[offset + 3] << 24);
-
-    // Unpack 32 bits into 32 signed values (-1 or +1)
-    int vi_bytes[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int shift = j * 4;
-        const int bits4 = (v >> shift) & 0x0F;
-        const int b0 = (bits4 & 0x01) ? 1 : -1;
-        const int b1 = (bits4 & 0x02) ? 1 : -1;
-        const int b2 = (bits4 & 0x04) ? 1 : -1;
-        const int b3 = (bits4 & 0x08) ? 1 : -1;
-        vi_bytes[j] = (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
-    }
-
-    // Compute dot product for this 32-element chunk
     int sumi = 0;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int u = get_int_b4(bq8_1_chunk->qs, j);
-        sumi = ggml_cuda_dp4a(vi_bytes[j], u, sumi);
+    for (int j = 0; j < 2; ++j) {
+        const int q  = qs[j];
+
+        const int u0 = get_int_b4(bq8_1_chunk->qs, j*4+0);
+        const int u1 = get_int_b4(bq8_1_chunk->qs, j*4+1);
+        const int u2 = get_int_b4(bq8_1_chunk->qs, j*4+2);
+        const int u3 = get_int_b4(bq8_1_chunk->qs, j*4+3);
+
+#if defined(GGML_USE_HIP)
+        const uint32_t q_bits = (uint16_t) q;
+
+        // Expand each group of four Q1_0 bits into byte selectors for v_perm_b32.
+        const uint32_t q0_bits = q_bits >>  0;
+        const uint32_t q1_bits = q_bits >>  4;
+        const uint32_t q2_bits = q_bits >>  8;
+        const uint32_t q3_bits = q_bits >> 12;
+
+        const uint32_t q0_indices = (q0_bits & 0x01) | ((q0_bits & 0x02) << 7) | ((q0_bits & 0x04) << 14) | ((q0_bits & 0x08) << 21);
+        const uint32_t q1_indices = (q1_bits & 0x01) | ((q1_bits & 0x02) << 7) | ((q1_bits & 0x04) << 14) | ((q1_bits & 0x08) << 21);
+        const uint32_t q2_indices = (q2_bits & 0x01) | ((q2_bits & 0x02) << 7) | ((q2_bits & 0x04) << 14) | ((q2_bits & 0x08) << 21);
+        const uint32_t q3_indices = (q3_bits & 0x01) | ((q3_bits & 0x02) << 7) | ((q3_bits & 0x04) << 14) | ((q3_bits & 0x08) << 21);
+
+        const int v0 = ggml_hip_perm(0x000001FF, 0x000001FF, q0_indices);
+        const int v1 = ggml_hip_perm(0x000001FF, 0x000001FF, q1_indices);
+        const int v2 = ggml_hip_perm(0x000001FF, 0x000001FF, q2_indices);
+        const int v3 = ggml_hip_perm(0x000001FF, 0x000001FF, q3_indices);
+#else
+        // unpack crumbs into nibble indices
+        const int n0 = __byte_perm(0x11100100, 0x11100100, q >> 0); // [0, 1, 4, 5] [ 8,  9, 12, 13]
+        const int n1 = __byte_perm(0x11100100, 0x11100100, q >> 2); // [2, 3, 6, 7] [10, 11, 14, 15]
+        // unpack nibbles into byte values
+        const int s0 = __byte_perm(0x01FF, 0x01FF, n0 >>  0);
+        const int s1 = __byte_perm(0x01FF, 0x01FF, n1 >>  0);
+        const int s2 = __byte_perm(0x01FF, 0x01FF, n0 >> 16);
+        const int s3 = __byte_perm(0x01FF, 0x01FF, n1 >> 16);
+        // unshuffle values
+        const int v0 = __byte_perm(s0, s1, 0x5410);
+        const int v1 = __byte_perm(s0, s1, 0x7632);
+        const int v2 = __byte_perm(s2, s3, 0x5410);
+        const int v3 = __byte_perm(s2, s3, 0x7632);
+#endif // defined(GGML_USE_HIP)
+
+        sumi = ggml_cuda_dp4a(v0, u0, sumi);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+        sumi = ggml_cuda_dp4a(v2, u2, sumi);
+        sumi = ggml_cuda_dp4a(v3, u3, sumi);
     }
 
     // Apply Q1_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d1 * d8 * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q2_0 * bq2_0 = (const block_q2_0 *) vbq + kbx;
+
+    // Q2_0 (group 64): 64 elements with ONE scale, 2 bits per element (4 elements per byte)
+    // Q8_1: 32 elements per block with individual scales
+    // iqs selects which of the 2 chunks of 32 elements to process (0-1)
+
+    const float     d2 = bq2_0->d;
+    const int16_t * qs = (const int16_t *) bq2_0->qs + iqs * 4;
+
+    // Process only the chunk specified by iqs
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int q  = qs[j];
+        const int u  = get_int_b4(bq8_1_chunk->qs, j*2+0);
+        const int v  = get_int_b4(bq8_1_chunk->qs, j*2+1);
+
+#if defined(GGML_USE_HIP)
+        const uint32_t qx_indices = (q & 0x03) | ((q & 0x0C) << 6) | ((q & 0x30) << 12) | ((q & 0xC0) << 18);
+        const uint32_t qy_bits    = q >> 8;
+        const uint32_t qy_indices = (qy_bits & 0x03) | ((qy_bits & 0x0C) << 6) | ((qy_bits & 0x30) << 12) | ((qy_bits & 0xC0) << 18);
+        const int      qx         = ggml_hip_perm(0x020100FF, 0x020100FF, qx_indices);
+        const int      qy         = ggml_hip_perm(0x020100FF, 0x020100FF, qy_indices);
+#else
+        // unpack even and odd crumbs into byte values
+        const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+        const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+        // unshuffle values
+        const int qx = __byte_perm(qe, qo, 0x5140);
+        const int qy = __byte_perm(qe, qo, 0x7362);
+#endif // defined(GGML_USE_HIP)
+
+        sumi = ggml_cuda_dp4a(u, qx, sumi);
+        sumi = ggml_cuda_dp4a(v, qy, sumi);
+    }
+
+    // Apply Q2_0's single scale and this chunk's Q8_1 scale
+    const float d8 = __low2float(bq8_1_chunk->ds);
+    return d2 * d8 * sumi;
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
@@ -1078,18 +978,31 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
 
     const block_q2_K * bq2_K = (const block_q2_K *) vbq + kbx;
 
+    // iqs is in 0,2..14, each 32 bytes of qs hold 4 q8_1 blocks (one per 2 bit shift)
     const int bq8_offset = QR2_K * (iqs / QI8_1);
-    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
+    const int iqs8 = iqs % QI8_1;
 
-    const uint8_t * scales = bq2_K->scales + scale_offset;
+    int v[VDR_Q2_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
+        v[j] = get_int_b4(bq2_K->qs, iqs + j);
+    }
 
-    const int v = get_int_b4(bq2_K->qs, iqs);
-    int    u[QR2_K];
+    // scale of shift i is byte 2*i + (iqs8 >= QI8_1/2) of the 8 bytes for this half
+    const int sc_shift = 8 * (iqs8 / (QI8_1/2));
+    int scales[2];
+    scales[0] = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 0) >> sc_shift;
+    scales[1] = get_int_b4(bq2_K->scales, 2*(iqs / QI8_1) + 1) >> sc_shift;
+
+    int    u[VDR_Q2_K_Q8_1_MMVQ*QR2_K];
     float d8[QR2_K];
 
 #pragma unroll
-    for (int i = 0; i < QR2_K; ++ i) {
-        u[i]  = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
+    for (int i = 0; i < QR2_K; ++i) {
+#pragma unroll
+        for (int j = 0; j < VDR_Q2_K_Q8_1_MMVQ; ++j) {
+            u[VDR_Q2_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs8 + j);
+        }
         d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
     }
 
@@ -1101,26 +1014,42 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
 
     const block_q3_K * bq3_K = (const block_q3_K *) vbq + kbx;
 
+    // iqs is in 0,2..14, each 32 bytes of qs hold 4 q8_1 blocks (one per 2 bit shift)
     const int bq8_offset = QR3_K * (iqs / (QI3_K/2));
-    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1/2);
+    const int iqs8 = iqs % QI8_1;
 
     const float d = bq3_K->d;
 
-    const int vl = get_int_b2(bq3_K->qs, iqs);
+    int vl[VDR_Q3_K_Q8_1_MMVQ];
+    int vh[VDR_Q3_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+        vl[j] = get_int_b2(bq3_K->qs, iqs + j);
+        vh[j] = get_int_b2(bq3_K->hmask, iqs8 + j) >> bq8_offset;
+    }
 
-    // invert the mask with ~ so that a 0/1 results in 4/0 being subtracted
-    const int vh = ~get_int_b2(bq3_K->hmask, iqs % (QI3_K/2)) >> bq8_offset;
+    // sub-block 8*(iqs/8) + 2*i + (iqs8 >= QI8_1/2) for shift i:
+    // 4 low bits in nibble iqs/8 of bytes, 2 high bits at bit 4*(iqs/8) + 2*(i/2) of bytes 8..11
+    const int sc_shift = 8 * (iqs8 / (QI8_1/2)) + 4 * (iqs / (QI3_K/2));
+    int scales[3];
+#pragma unroll
+    for (int l = 0; l < 3; ++l) {
+        scales[l] = get_int_b2(bq3_K->scales, l) >> sc_shift;
+    }
 
-    int    u[QR3_K];
+    int    u[VDR_Q3_K_Q8_1_MMVQ*QR3_K];
     float d8[QR3_K];
 
 #pragma unroll
     for (int i = 0; i < QR3_K; ++i) {
-        u[i]  = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
+#pragma unroll
+        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+            u[VDR_Q3_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs8 + j);
+        }
         d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
     }
 
-    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
+    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, scales, d, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
@@ -1144,16 +1073,20 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     v[0] = q4[0];
     v[1] = q4[4];
 
+    // branchless so nvcc can hoist this out of the ncols_dst loop
     const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+    const int j  = bq8_offset/2;
+    const int jm = j & 1;
+
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
+
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+
     uint16_t aux[2];
-    const int j = bq8_offset/2;
-    if (j < 2) {
-        aux[0] = scales[j+0] & 0x3f3f;
-        aux[1] = scales[j+2] & 0x3f3f;
-    } else {
-        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
-        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
-    }
+    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
@@ -1189,16 +1122,21 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     vh[0] = qh[0] >> bq8_offset;
     vh[1] = qh[4] >> bq8_offset;
 
+    // same as q4_K
     const uint16_t * scales = (const uint16_t *)bq5_K->scales;
+    const int j  = bq8_offset/2;
+    const int jm = j & 1;
+
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
+
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+
     uint16_t aux[2];
-    const int j = bq8_offset/2;
-    if (j < 2) {
-        aux[0] = scales[j+0] & 0x3f3f;
-        aux[1] = scales[j+2] & 0x3f3f;
-    } else {
-        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
-        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
-    }
+    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
 
@@ -1224,17 +1162,25 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
     const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
 
-    const int vl = get_int_b2(bq6_K->ql, iqs);
-    const int vh = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4)) >> vh_shift;
+    int vl[VDR_Q6_K_Q8_1_MMVQ];
+    int vh[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        vl[j] = get_int_b2(bq6_K->ql, iqs + j);
+        vh[j] = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
+    }
 
     const int8_t * scales = bq6_K->scales + scale_offset;
 
-    int    u[QR6_K];
+    int    u[VDR_Q6_K_Q8_1_MMVQ*QR6_K];
     float d8[QR6_K];
 
 #pragma unroll
     for (int i = 0; i < QR6_K; ++i) {
-        u[i]  = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1);
+#pragma unroll
+        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            u[VDR_Q6_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1 + j);
+        }
         d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
     }
 

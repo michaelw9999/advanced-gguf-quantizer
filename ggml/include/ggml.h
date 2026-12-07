@@ -381,6 +381,8 @@ extern "C" {
     GGML_API void        ggml_fp32_to_bf16_row_ref(const float *, ggml_bf16_t *, int64_t);
     GGML_API void        ggml_fp32_to_bf16_row(const float *, ggml_bf16_t *, int64_t);
 
+    typedef struct { uint8_t bits; } ggml_fp8_e4m3_t;
+
     struct ggml_object;
     struct ggml_context;
     struct ggml_cgraph;
@@ -430,15 +432,21 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0       = 42,
-        GGML_TYPE_MXFP8      = 43,
+        GGML_TYPE_F8_E4M3    = 43,
+        GGML_TYPE_MXFP8      = 44,
         GGML_TYPE_MXFP6_E2M3 = 50,
         GGML_TYPE_COUNT      = 51,
     };
 
     // precision
     enum ggml_prec {
-        GGML_PREC_DEFAULT =  0, // stored as ggml_tensor.op_params, 0 by default
-        GGML_PREC_F32     = 10,
+        GGML_PREC_UNDEFINED =  0, // stored as ggml_tensor.op_params, 0 by default
+        GGML_PREC_DEFAULT   =  0, // alias for backward compatibility
+        GGML_PREC_F32       = 10,
+        GGML_PREC_BF16      = 15,
+        GGML_PREC_F16       = 20,
+        GGML_PREC_Q8        = 30,
+        GGML_PREC_Q4        = 40,
     };
 
     // op hint
@@ -477,7 +485,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
-        GGML_FTYPE_MOSTLY_MXFP8   = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_MXFP8   = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP6_E2M3 = 50, // except 1d tensors
     };
 
@@ -582,14 +591,43 @@ extern "C" {
 
         GGML_OP_CUSTOM,
 
+        GGML_OP_CROSS_ENTROPY_LOSS_SPARSE,
+        GGML_OP_CROSS_ENTROPY_LOSS_SPARSE_BACK,
         GGML_OP_CROSS_ENTROPY_LOSS,
         GGML_OP_CROSS_ENTROPY_LOSS_BACK,
         GGML_OP_OPT_STEP_ADAMW,
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_UNARY_BACK,
+
+        GGML_OP_LIGHTNING_INDEXER,
+        GGML_OP_DSV4_HC_COMB,
+        GGML_OP_DSV4_HC_PRE,
+        GGML_OP_DSV4_HC_POST,
+        GGML_OP_TOP_K_MASK,
 
         GGML_OP_COUNT,
+    };
+
+    enum ggml_custom_op_kind {
+        GGML_CUSTOM_OP_KIND_UNKNOWN = 0,
+        GGML_CUSTOM_OP_KIND_MUL_MAT_ID_BACK_SRC0,
+        GGML_CUSTOM_OP_KIND_MUL_MAT_ID_BACK_SRC1,
+        GGML_CUSTOM_OP_KIND_GET_ROWS_BACK_BATCHED,
+        GGML_CUSTOM_OP_KIND_PACKED_MUL_MAT_BACK_SRC1,
+        GGML_CUSTOM_OP_KIND_PACKED_MUL_MAT_ID_BACK_SRC1,
+        GGML_CUSTOM_OP_KIND_SSM_CONV_BACK_SRC0,
+        GGML_CUSTOM_OP_KIND_SSM_CONV_BACK_SRC1,
+        GGML_CUSTOM_OP_KIND_SSM_SCAN_BACK,
+        GGML_CUSTOM_OP_KIND_GATED_DELTA_NET_BACK,
+        GGML_CUSTOM_OP_KIND_GATED_LINEAR_ATTN_BACK,
+        GGML_CUSTOM_OP_KIND_RWKV_WKV6_BACK,
+        GGML_CUSTOM_OP_KIND_RWKV_WKV7_BACK,
+        // A CUDA-only operation supplied by a caller such as a native
+        // optimizer.  It is used by training to consume matrix-product
+        // operands without materializing a tensor-wide weight gradient.
+        GGML_CUSTOM_OP_KIND_EXTERNAL_CUDA,
     };
 
     enum ggml_unary_op {
@@ -626,6 +664,7 @@ extern "C" {
         GGML_GLU_OP_SWIGLU_OAI,
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
+        GGML_GLU_OP_SWIGLU_CLAMP,
 
         GGML_GLU_OP_COUNT,
     };
@@ -762,6 +801,7 @@ extern "C" {
     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
+    GGML_API bool    ggml_needs_scale(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
@@ -781,6 +821,7 @@ extern "C" {
     GGML_API bool ggml_is_contiguous_0(const struct ggml_tensor * tensor); // same as ggml_is_contiguous()
     GGML_API bool ggml_is_contiguous_1(const struct ggml_tensor * tensor); // contiguous for dims >= 1
     GGML_API bool ggml_is_contiguous_2(const struct ggml_tensor * tensor); // contiguous for dims >= 2
+    GGML_API bool ggml_is_contiguous_to_3(const struct ggml_tensor * tensor); // contiguous for dims < 3
 
     // returns whether the tensor elements are allocated as one contiguous block of memory (no gaps, but permutation ok)
     GGML_API bool ggml_is_contiguously_allocated(const struct ggml_tensor * tensor);
@@ -1202,6 +1243,14 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // Computes d(unary(b))/db * a. The unary operation and any operation
+    // parameters (for example XIELU coefficients) are copied from forward.
+    GGML_API struct ggml_tensor * ggml_unary_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+      const struct ggml_tensor  * forward);
+
     // hardswish(x) = x * relu6(x + 3) / 6
     GGML_API struct ggml_tensor * ggml_hardswish(
             struct ggml_context * ctx,
@@ -1425,11 +1474,31 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    // matrix multiplication with optional quantization scales
+    GGML_API struct ggml_tensor * ggml_mul_mat_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * scale_a,
+            struct ggml_tensor  * scale_b);
+
     // change the precision of a matrix multiplication
     // set to GGML_PREC_F32 for higher precision (useful for phi-2)
     GGML_API void ggml_mul_mat_set_prec(
             struct ggml_tensor * a,
             enum ggml_prec       prec);
+
+    GGML_API bool ggml_prec_set_src(
+            struct ggml_tensor * a,
+            enum ggml_prec       prec,
+            int                  idx);
+
+    GGML_API enum ggml_prec ggml_prec_get_acc(
+            const struct ggml_tensor * a);
+
+    GGML_API enum ggml_prec ggml_prec_get_src(
+            const struct ggml_tensor * a,
+            int                        idx);
 
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
@@ -1442,6 +1511,15 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // indirect matrix multiplication with optional quantization scales
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * scale_as,
+            struct ggml_tensor  * scale_b);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -1876,6 +1954,10 @@ extern "C" {
             float                 attn_factor,
             float                 beta_fast,
             float                 beta_slow);
+
+    GGML_API struct ggml_tensor * ggml_rope_set_offset(
+            struct ggml_tensor  * a,
+            int                   n_offs);
 
     // in-place, returns view(a)
     GGML_API struct ggml_tensor * ggml_rope_ext_inplace(
@@ -2411,6 +2493,17 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * kv_rows,
+            float                 scale,
+            float                 max_bias,
+            float                 logit_softcap);
+
     GGML_API void ggml_flash_attn_ext_set_prec(
             struct ggml_tensor * a,
             enum ggml_prec       prec);
@@ -2418,9 +2511,22 @@ extern "C" {
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
+    GGML_API void ggml_flash_attn_ext_set_n_kv_max(
+            struct ggml_tensor * a,
+            int32_t              n_kv_max);
+
+    GGML_API void ggml_flash_attn_ext_set_sinks(
+            struct ggml_tensor * a,
+            struct ggml_tensor * sinks);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2561,6 +2667,61 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state);
 
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * n_rep,
+            bool                  keep);
+
+    GGML_API struct ggml_tensor * ggml_lightning_indexer(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
+
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_comb(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mixes,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * base,
+            float                 eps,
+            int32_t               n_iter);
+
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weights);
+
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre_gated(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gate,
+            float                 scale);
+
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * post,
+            struct ggml_tensor  * comb);
+
+    GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
@@ -2619,6 +2780,10 @@ extern "C" {
             void                  * userdata);
 
     typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst , int ith, int nth, void * userdata);
+    typedef void (*ggml_external_cuda_op_t)(
+            struct ggml_tensor * dst,
+            void               * cuda_stream,
+            void               * userdata);
 
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,
@@ -2642,12 +2807,38 @@ extern "C" {
             int                   n_tasks,
             void                * userdata);
 
+    GGML_API struct ggml_tensor * ggml_external_cuda_4d(
+            struct ggml_context    * ctx,
+            enum ggml_type           type,
+            int64_t                  ne0,
+            int64_t                  ne1,
+            int64_t                  ne2,
+            int64_t                  ne3,
+            struct ggml_tensor    ** args,
+            int                      n_args,
+            ggml_external_cuda_op_t  compute,
+            void                   * userdata);
+
+    GGML_API enum ggml_custom_op_kind ggml_custom_op_kind(const struct ggml_tensor * tensor);
+
     // loss function
 
     GGML_API struct ggml_tensor * ggml_cross_entropy_loss(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,  // logits
             struct ggml_tensor  * b); // labels
+
+    // Sparse causal cross entropy. Target IDs outside [0, logits->ne[0]) are ignored.
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_sparse(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // logits (F32)
+            struct ggml_tensor  * b); // target token ids (I32), one per row
+
+    GGML_API struct ggml_tensor * ggml_cross_entropy_loss_sparse_back(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,  // gradient of the scalar loss
+            struct ggml_tensor  * b,  // logits (F32)
+            struct ggml_tensor  * c); // target token ids (I32), one per row
 
     GGML_API struct ggml_tensor * ggml_cross_entropy_loss_back(
             struct ggml_context * ctx,
@@ -2713,6 +2904,49 @@ extern "C" {
         struct ggml_context *  ctx,        // context for gradient computation
         struct ggml_cgraph  *  cgraph,
         struct ggml_tensor  ** grad_accs);
+
+    // Optional consumer for parameter gradients. Returning a node transfers
+    // ownership of that gradient contribution to the consumer and prevents a
+    // tensor-wide parameter gradient from being constructed.
+    typedef struct ggml_tensor * (*ggml_param_gradient_consumer_t)(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * forward_op,
+            struct ggml_tensor  * parameter,
+            int                   source_index,
+            struct ggml_tensor  * output_gradient,
+            void                * userdata);
+
+    // Called after every backward contribution has been constructed. This
+    // lets a gradient consumer append validation/update nodes after all
+    // producer nodes while retaining the exact activation lifetimes it needs.
+    typedef void (*ggml_param_gradient_finalizer_t)(
+            struct ggml_context * ctx,
+            struct ggml_cgraph  * cgraph,
+            void                * userdata);
+
+    GGML_API void ggml_build_backward_expand_ex(
+        struct ggml_context                * ctx,
+        struct ggml_cgraph                 * cgraph,
+        struct ggml_tensor                ** grad_accs,
+        ggml_param_gradient_consumer_t       parameter_gradient_consumer,
+        ggml_param_gradient_finalizer_t      parameter_gradient_finalizer,
+        void                               * parameter_gradient_consumer_ud);
+
+    // Builds a backward graph that retains only explicit checkpoints and
+    // rematerializes other pure forward nodes for their backward consumers.
+    // gb_tmp owns the ordinary backward nodes before their forward operands
+    // are rewritten; gb receives the executable checkpointed graph.
+    GGML_API void ggml_build_backward_expand_checkpointed_ex(
+        struct ggml_context                * ctx,
+        struct ggml_cgraph                 * gf,
+        struct ggml_cgraph                 * gb,
+        struct ggml_cgraph                 * gb_tmp,
+        struct ggml_tensor                ** grad_accs,
+        ggml_param_gradient_consumer_t       parameter_gradient_consumer,
+        ggml_param_gradient_finalizer_t      parameter_gradient_finalizer,
+        void                               * parameter_gradient_consumer_ud,
+        struct ggml_tensor * const         * checkpoints,
+        int                                  n_checkpoints);
 
     // graph allocation in a context
     GGML_API struct ggml_cgraph * ggml_new_graph       (struct ggml_context * ctx); // size = GGML_DEFAULT_GRAPH_SIZE, grads = false

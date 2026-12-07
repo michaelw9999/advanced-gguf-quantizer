@@ -22,6 +22,7 @@
 #include <cctype>
 #include <clocale>
 #include <cmath>
+#include <clocale>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -177,8 +178,12 @@ static void nvfp4_cfg_set_rsf_depth(nvfp4_cuda_runtime_cfg & cfg, int depth) {
     cfg.reserved_i32 |= depth << NVFP4_CUDA_RSF_DEPTH_SHIFT;
 }
 
+// RSF scale fitting turned off: the preset's policy with only the encoder's a/b search
+static constexpr int NVFP4_RSF_MODE_OFF = -1;
+
 static const char * nvfp4_rsf_mode_name(int mode) {
     switch (mode) {
+        case NVFP4_RSF_MODE_OFF:         return "off";
         case NVFP4_CUDA_RSF_MODE_TENSOR: return "tensor";
         case NVFP4_CUDA_RSF_MODE_SLICE:  return "slice";
         case NVFP4_CUDA_RSF_MODE_EXPERT: return "expert";
@@ -190,6 +195,10 @@ static const char * nvfp4_rsf_mode_name(int mode) {
 static bool nvfp4_parse_rsf_mode(const char * value, int & out) {
     if (value == nullptr || value[0] == '\0') {
         return false;
+    }
+    if (striequals(value, "off") || striequals(value, "none")) {
+        out = NVFP4_RSF_MODE_OFF;
+        return true;
     }
     if (striequals(value, "tensor")) {
         out = NVFP4_CUDA_RSF_MODE_TENSOR;
@@ -544,6 +553,9 @@ struct nvfp4_selector_device_sample_entry {
     const float * tune_x_device = nullptr;
     const float * qw_device = nullptr;
     int64_t n_device = 0;
+    size_t bytes = 0;
+    uint64_t last_use = 0;
+    int pins = 0;
 
     ~nvfp4_selector_device_sample_entry() {
         if (cache != nullptr) {
@@ -570,17 +582,98 @@ struct nvfp4_selector_device_sample_entry {
     }
 };
 
+// Device weight samples depend only on the source tensor and the sampling
+// parameters, never on the candidate policy, so one bank is shared by every
+// binding and survives across policies. The selector evaluates well over a
+// hundred policies in deep mode; rebuilding the same sample for each one was
+// the dominant cost of the search. Residency is bounded by a byte budget with
+// least-recently-used eviction instead of a full clear between policies.
 struct nvfp4_selector_device_sample_bank {
     std::mutex mutex;
     std::vector<std::unique_ptr<nvfp4_selector_device_sample_entry>> entries;
+    size_t bytes = 0;
+    size_t budget_bytes = 0;
+    uint64_t tick = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+
+    // Caller must hold mutex. Never evicts a pinned entry: callers use the raw
+    // device pointers after dropping the lock, so an in-flight sample must stay
+    // alive until its view is released.
+    void evict_to_budget(size_t incoming_bytes) {
+        if (budget_bytes == 0) {
+            return;
+        }
+        while (bytes + incoming_bytes > budget_bytes) {
+            size_t victim = entries.size();
+            uint64_t oldest = std::numeric_limits<uint64_t>::max();
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const auto & entry = entries[i];
+                if (entry->pins != 0) {
+                    continue;
+                }
+                if (entry->last_use < oldest) {
+                    oldest = entry->last_use;
+                    victim = i;
+                }
+            }
+            if (victim >= entries.size()) {
+                return;
+            }
+            bytes -= std::min(bytes, entries[victim]->bytes);
+            entries.erase(entries.begin() + (ptrdiff_t) victim);
+            ++evictions;
+        }
+    }
 };
 
+// Holds a pin on the bank entry it points at, so the sample cannot be evicted
+// by another worker while these device pointers are still in use.
 struct nvfp4_selector_device_sample_view {
     const float * x_device = nullptr;
     const float * tune_x_device = nullptr;
     const float * qw_device = nullptr;
     int64_t n_device = 0;
     float x_scale = 1.0f;
+
+    nvfp4_selector_device_sample_view() = default;
+    nvfp4_selector_device_sample_view(const nvfp4_selector_device_sample_view &) = delete;
+    nvfp4_selector_device_sample_view & operator=(const nvfp4_selector_device_sample_view &) = delete;
+
+    ~nvfp4_selector_device_sample_view() {
+        release();
+    }
+
+    void release() {
+        if (bank_ != nullptr && entry_ != nullptr) {
+            std::lock_guard<std::mutex> lock(bank_->mutex);
+            if (entry_->pins > 0) {
+                --entry_->pins;
+            }
+        }
+        bank_ = nullptr;
+        entry_ = nullptr;
+    }
+
+    void reset() {
+        release();
+        x_device = nullptr;
+        tune_x_device = nullptr;
+        qw_device = nullptr;
+        n_device = 0;
+        x_scale = 1.0f;
+    }
+
+    // Caller must hold bank.mutex and must have already incremented entry.pins.
+    void adopt(nvfp4_selector_device_sample_bank & bank, nvfp4_selector_device_sample_entry & entry) {
+        bank_ = &bank;
+        entry_ = &entry;
+    }
+
+private:
+    nvfp4_selector_device_sample_bank * bank_ = nullptr;
+    nvfp4_selector_device_sample_entry * entry_ = nullptr;
 };
 
 struct selector_binding {
@@ -823,8 +916,11 @@ static bool quantize_binding_prepare_shape(
 
     shape.nb_total = (shape.nrows * shape.n_per_row) / traits::block_size;
     if constexpr (traits::supports_sample_only) {
+        const int64_t per_slice_sample_blocks = (shape.sample_only && shape.n_slices > 1)
+            ? std::max<int64_t>(1, (sample_blocks_override + shape.n_slices - 1) / shape.n_slices)
+            : sample_blocks_override;
         shape.sample_nb_for_bytes = shape.sample_only
-            ? selector_sample_blocks(shape.nb_total, sample_blocks_override)
+            ? selector_sample_blocks(shape.nb_total, per_slice_sample_blocks)
             : 0;
     } else {
         shape.sample_nb_for_bytes = 0;
@@ -3184,17 +3280,34 @@ static int32_t selector_parse_layer(const std::string & name) {
 }
 
 static selector_tensor_class selector_classify_tensor(const std::string & name) {
-    if (name == "token_embd.weight" || name == "output.weight" || name == "token_embd_norm.weight" || name == "output_norm.weight") {
+    if (name == "token_embd.weight" ||
+            name == "output.weight" ||
+            name == "token_embd_norm.weight" ||
+            name == "output_norm.weight" ||
+            name == "per_layer_token_embd.weight") {
         return selector_tensor_class::EMBEDDING_OUTPUT;
     }
-    if (name.find(".ffn_gate_inp") != std::string::npos || name.find(".altup_router") != std::string::npos || name.find(".router") != std::string::npos) {
-        return selector_tensor_class::ROUTER;
-    }
-    if (name.find(".attn_gate.weight") != std::string::npos) {
+    if (name.find(".ffn_gate_inp") != std::string::npos ||
+            name.find(".altup_router") != std::string::npos ||
+            name.find(".router") != std::string::npos ||
+            name.find(".attn_gate.weight") != std::string::npos ||
+            name.find("hc_attn_") != std::string::npos ||
+            name.find("hc_ffn_") != std::string::npos ||
+            name.find("output_hc_") != std::string::npos ||
+            name.find("hc_head_") != std::string::npos) {
         return selector_tensor_class::ROUTER;
     }
     if (name.find(".attn_output.weight") != std::string::npos || name.find(".wo.weight") != std::string::npos) {
         return selector_tensor_class::ATTN_OUT;
+    }
+    if (name.find(".attn_qkv_gate.weight") != std::string::npos ||
+        name.find(".ssm_out.weight") != std::string::npos ||
+        name.find(".ssm_in.weight") != std::string::npos ||
+        name.find(".ssm_alpha.weight") != std::string::npos ||
+        name.find(".ssm_beta.weight") != std::string::npos ||
+        name.find(".ssm_conv1d.weight") != std::string::npos ||
+        name.find(".ssm_") != std::string::npos) {
+        return selector_tensor_class::SSM;
     }
     if (name.find(".attn_q.weight") != std::string::npos ||
         name.find(".attn_k.weight") != std::string::npos ||
@@ -3202,7 +3315,11 @@ static selector_tensor_class selector_classify_tensor(const std::string & name) 
         name.find(".attn_qkv.weight") != std::string::npos) {
         return selector_tensor_class::ATTN_QKV;
     }
-    if (name.find(".ffn_up_exps.weight") != std::string::npos ||
+    if (name.find("_shexp.weight") != std::string::npos) {
+        return selector_tensor_class::DENSE_MLP;
+    }
+    if (name.find(".ffn_gate_exps.weight") != std::string::npos ||
+        name.find(".ffn_up_exps.weight") != std::string::npos ||
         name.find(".ffn_gate.weight") != std::string::npos ||
         name.find(".ffn_up.weight") != std::string::npos) {
         return selector_tensor_class::EXPERT_UP_GATE;
@@ -3212,14 +3329,6 @@ static selector_tensor_class selector_classify_tensor(const std::string & name) 
     }
     if (name.find(".ffn_down.weight") != std::string::npos) {
         return selector_tensor_class::DENSE_MLP;
-    }
-    if (name.find(".ssm_out.weight") != std::string::npos ||
-        name.find(".ssm_in.weight") != std::string::npos ||
-        name.find(".ssm_alpha.weight") != std::string::npos ||
-        name.find(".ssm_beta.weight") != std::string::npos ||
-        name.find(".ssm_conv1d.weight") != std::string::npos ||
-        name.find(".ssm_") != std::string::npos) {
-        return selector_tensor_class::SSM;
     }
     return selector_tensor_class::OTHER;
 }
@@ -3527,24 +3636,22 @@ static bool quantize_tensor_copy_in(ggml_tensor * tensor, const void * src, size
     if (tensor == nullptr || src == nullptr) {
         return false;
     }
-    if (ggml_cuda_tensor_set_host(tensor, src, nbytes, nullptr)) {
-        return true;
-    }
+    // Path order must mirror quantize_tensor_copy_out. The two are a
+    // round-trip pair, and they resolved the tensor differently: copy_out went
+    // through the buffer while this went straight to the CUDA helper, which
+    // resolves data_device[] ahead of tensor->data. For a repacked NVFP4
+    // tensor those are different memory, so a restore wrote snapshot bytes
+    // somewhere other than where they were read from, leaving strides that
+    // sent a later matmul out of bounds.
     if (tensor->buffer != nullptr) {
         if (ggml_backend_buffer_is_host(tensor->buffer)) {
             return false;
         }
-        const char * buffer_name = ggml_backend_buffer_name(tensor->buffer);
-        if (buffer_name != nullptr && std::strstr(buffer_name, "CUDA") != nullptr) {
-            return false;
-        }
-        ggml_backend_tensor_set(tensor, const_cast<void *>(src), 0, nbytes);
+        ggml_backend_tensor_set(tensor, src, 0, nbytes);
         return true;
     }
-    if (tensor->data != nullptr) {
-        if (ggml_cuda_tensor_set_host(tensor, src, nbytes, nullptr)) {
-            return true;
-        }
+    if (tensor->data != nullptr && ggml_cuda_tensor_set_host(tensor, src, nbytes, nullptr)) {
+        return true;
     }
     return false;
 }
@@ -3883,6 +3990,18 @@ static bool selector_type_is_k_rsf_capable(ggml_type type) {
 }
 
 static const char * selector_tensor_role_name(const std::string & name, selector_tensor_class cls) {
+    if (name.find("hc_attn_") != std::string::npos ||
+        name.find("hc_ffn_") != std::string::npos ||
+        name.find("output_hc_") != std::string::npos ||
+        name.find("hc_head_") != std::string::npos) {
+        return "hc";
+    }
+    if (name.find("_shexp.weight") != std::string::npos) {
+        return "ffn_shexp";
+    }
+    if (name.find(".attn_qkv_gate.weight") != std::string::npos) {
+        return "attn_qkv_gate";
+    }
     if (name.find(".attn_gate.weight") != std::string::npos) {
         return "attn_gate";
     }
@@ -3913,7 +4032,9 @@ static const char * selector_tensor_role_name(const std::string & name, selector
     if (name.find(".ssm_out.weight") != std::string::npos) {
         return "ssm_out";
     }
-    if (name.find(".ssm_alpha.weight") != std::string::npos || name.find(".ssm_beta.weight") != std::string::npos) {
+    if (name.find(".ssm_alpha.weight") != std::string::npos ||
+        name.find(".ssm_beta.weight") != std::string::npos ||
+        name.find(".ssm_beta_alpha.weight") != std::string::npos) {
         return "ssm_control";
     }
     if (name.find(".ssm_") != std::string::npos) {
@@ -3924,17 +4045,20 @@ static const char * selector_tensor_role_name(const std::string & name, selector
 
 static double selector_tensor_role_importance(const std::string & name, selector_tensor_class cls) {
     const char * role = selector_tensor_role_name(name, cls);
-    if (striequals(role, "attn_gate"))    return 1.25;
-    if (striequals(role, "ssm_out"))      return 1.24;
-    if (striequals(role, "ffn_down"))     return 1.20;
-    if (striequals(role, "attn_qkv"))     return 1.16;
-    if (striequals(role, "attn_output"))  return 1.12;
-    if (striequals(role, "attn_k"))       return 1.10;
-    if (striequals(role, "attn_v"))       return 1.10;
-    if (striequals(role, "ssm_control"))  return 1.10;
-    if (striequals(role, "attn_q"))       return 0.98;
-    if (striequals(role, "ffn_gate"))     return 1.06;
-    if (striequals(role, "ffn_up"))       return 1.02;
+    if (striequals(role, "hc"))            return 1.30;
+    if (striequals(role, "ffn_shexp"))     return 1.22;
+    if (striequals(role, "attn_qkv_gate")) return 1.14;
+    if (striequals(role, "attn_gate"))     return 1.25;
+    if (striequals(role, "ssm_out"))       return 1.24;
+    if (striequals(role, "ffn_down"))      return 1.20;
+    if (striequals(role, "attn_qkv"))      return 1.16;
+    if (striequals(role, "attn_output"))   return 1.12;
+    if (striequals(role, "attn_k"))        return 1.10;
+    if (striequals(role, "attn_v"))        return 1.10;
+    if (striequals(role, "ssm_control"))   return 1.10;
+    if (striequals(role, "attn_q"))        return 0.98;
+    if (striequals(role, "ffn_gate"))      return 1.06;
+    if (striequals(role, "ffn_up"))        return 1.02;
 
     switch (cls) {
         case selector_tensor_class::ATTN_QKV:         return 1.10;
@@ -3952,7 +4076,10 @@ static double selector_tensor_role_importance(const std::string & name, selector
 
 static double selector_tensor_role_gate_mul(const std::string & name, selector_tensor_class cls) {
     const char * role = selector_tensor_role_name(name, cls);
-    if (striequals(role, "ssm_control"))  return 0.70;
+    if (striequals(role, "hc"))            return 0.65;
+    if (striequals(role, "ffn_shexp"))     return 0.78;
+    if (striequals(role, "attn_qkv_gate")) return 0.86;
+    if (striequals(role, "ssm_control"))   return 0.70;
     if (striequals(role, "attn_gate"))    return 0.78;
     if (striequals(role, "ssm_out"))      return 0.80;
     if (striequals(role, "ffn_down"))     return 0.84;
@@ -4032,6 +4159,7 @@ static double selector_type_candidate_roi(
 static double selector_type_speed_penalty(ggml_type type) {
     switch (type) {
         case GGML_TYPE_MXFP6_E2M3: return 0.03;
+        case GGML_TYPE_MXFP8:      return 0.06;
         case GGML_TYPE_Q5_0:       return 0.08;
         case GGML_TYPE_Q4_K:       return 0.12;
         case GGML_TYPE_Q5_K:       return 0.14;
@@ -4046,6 +4174,7 @@ static double selector_type_speed_penalty(ggml_type type) {
 static double selector_type_quality_gain(ggml_type type) {
     switch (type) {
         case GGML_TYPE_MXFP6_E2M3: return 1.28;
+        case GGML_TYPE_MXFP8:      return 1.29;
         case GGML_TYPE_Q5_0:       return 1.13;
         case GGML_TYPE_Q4_K:       return 1.16;
         case GGML_TYPE_Q5_K:       return 1.22;
@@ -4073,11 +4202,12 @@ static double selector_tensor_role_type_gain(const std::string & name, selector_
 
     if (striequals(role, "ssm_control")) {
         pref =
-            type == GGML_TYPE_Q8_0 ? 1.55 :
+            (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP8) ? 1.55 :
             selector_type_is_k_rsf_capable(type) ? 0.62 : 0.85;
     } else if (striequals(role, "attn_gate") || striequals(role, "ssm_out") || striequals(role, "ffn_down")) {
         pref =
             type == GGML_TYPE_Q5_K ? 1.36 :
+            type == GGML_TYPE_MXFP8 ? 1.30 :
             type == GGML_TYPE_Q6_K ? 1.24 :
             type == GGML_TYPE_Q4_K ? 1.12 :
             type == GGML_TYPE_Q5_0 ? 1.02 :
@@ -4088,6 +4218,7 @@ static double selector_tensor_role_type_gain(const std::string & name, selector_
                striequals(role, "attn_output")) {
         pref =
             type == GGML_TYPE_Q5_K ? 1.24 :
+            type == GGML_TYPE_MXFP8 ? 1.24 :
             type == GGML_TYPE_Q4_K ? 1.14 :
             type == GGML_TYPE_Q6_K ? 1.12 :
             type == GGML_TYPE_Q5_0 ? 1.04 :
@@ -4097,6 +4228,7 @@ static double selector_tensor_role_type_gain(const std::string & name, selector_
             type == GGML_TYPE_Q4_K ? 1.14 :
             type == GGML_TYPE_Q5_0 ? 1.08 :
             type == GGML_TYPE_Q5_K ? 1.04 :
+            type == GGML_TYPE_MXFP8 ? 1.00 :
             type == GGML_TYPE_Q6_K ? 0.98 :
             type == GGML_TYPE_Q8_0 ? 0.72 : 0.92;
     }
@@ -4692,6 +4824,50 @@ static bool nvfp4_selector_device_sample_supported(const ggml_tensor * src_tenso
         src_tensor->type == GGML_TYPE_BF16;
 }
 
+// Residency budget for the shared device weight-sample bank. Samples are small
+// (a few MiB each) but there is one per tensor slice, so the cap is expressed
+// as a fraction of device memory with a hard ceiling, leaving the rest for the
+// runtime model and the encoder workspaces.
+static size_t selector_device_sample_budget_bytes() {
+    constexpr size_t default_ceiling  = (size_t) 4 * 1024 * 1024 * 1024;
+    constexpr size_t default_floor    = (size_t) 256 * 1024 * 1024;
+    constexpr double device_fraction  = 0.15;
+    constexpr double free_fraction    = 0.35;
+
+    const int64_t override_mib = selector_control_i64("DEVICE_SAMPLE_BUDGET_MIB", -1);
+    if (override_mib >= 0) {
+        return (size_t) override_mib * 1024 * 1024;
+    }
+
+    size_t budget = default_floor;
+#if defined(GGML_USE_CUDA)
+    if (ggml_backend_cuda_get_device_count() > 0) {
+        size_t cuda_free = 0;
+        size_t cuda_total = 0;
+        ggml_backend_cuda_get_device_memory(0, &cuda_free, &cuda_total);
+        if (cuda_total > 0) {
+            budget = (size_t) ((double) cuda_total * device_fraction);
+        }
+        // Bound by what is actually free, not just by the card's size. The GPU
+        // may be shared with another job, and a rented box is often already
+        // carrying something; sizing a cache from total memory would claim
+        // space that was never available.
+        if (cuda_free > 0) {
+            const size_t free_share = (size_t) ((double) cuda_free * free_fraction);
+            budget = std::min(budget, free_share);
+            // The floor below is a convenience, not a guarantee. Never let it
+            // push the cache past what is free.
+            if (free_share < default_floor) {
+                return free_share;
+            }
+        }
+    }
+#endif
+    budget = std::min(budget, default_ceiling);
+    budget = std::max(budget, default_floor);
+    return budget;
+}
+
 static bool nvfp4_selector_get_device_sample(
     const selector_binding & binding,
     int64_t slice_index,
@@ -4699,7 +4875,7 @@ static bool nvfp4_selector_get_device_sample(
     int64_t sample_phase,
     void * stream_key,
     nvfp4_selector_device_sample_view & out) {
-    out = {};
+    out.reset();
     const ggml_tensor * src_tensor = binding.source;
     if (sample_nb <= 0 || !binding.device_samples ||
             !nvfp4_selector_device_sample_supported(src_tensor, binding.source_tensor_scale) ||
@@ -4713,7 +4889,7 @@ static bool nvfp4_selector_get_device_sample(
         return false;
     }
     const int64_t nb_total = (nrows * n_per_row) / SELECTOR_WEIGHT_SAMPLE_BLOCK_SIZE;
-    if (sample_nb > nb_total || sample_nb * 32 < nb_total) {
+    if (sample_nb > nb_total) {
         return false;
     }
 
@@ -4732,18 +4908,49 @@ static bool nvfp4_selector_get_device_sample(
         ? 1.0f / quant_tensor_scale
         : 1.0f;
 
-    std::lock_guard<std::mutex> lock(binding.device_samples->mutex);
-    for (const auto & entry : binding.device_samples->entries) {
-        if (entry && entry->matches(slice_index, sample_nb, sample_phase, (int32_t) src_tensor->type, src_slice, imatrix_row, tune_x_mul)) {
-            out.x_device = entry->x_device;
-            out.tune_x_device = entry->tune_x_device;
-            out.qw_device = entry->qw_device;
-            out.n_device = entry->n_device;
-            out.x_scale = quant_tensor_scale;
-            return out.x_device != nullptr && out.tune_x_device != nullptr && out.n_device == sample_nb * SELECTOR_WEIGHT_SAMPLE_BLOCK_SIZE;
+    auto & bank = *binding.device_samples;
+    auto publish = [&](nvfp4_selector_device_sample_entry & entry) -> bool {
+        const bool ok =
+            entry.x_device != nullptr &&
+            entry.tune_x_device != nullptr &&
+            entry.n_device == sample_nb * SELECTOR_WEIGHT_SAMPLE_BLOCK_SIZE;
+        if (!ok) {
+            return false;
         }
+        entry.last_use = ++bank.tick;
+        ++entry.pins;
+        out.x_device = entry.x_device;
+        out.tune_x_device = entry.tune_x_device;
+        out.qw_device = entry.qw_device;
+        out.n_device = entry.n_device;
+        out.x_scale = quant_tensor_scale;
+        out.adopt(bank, entry);
+        return true;
+    };
+
+    auto find_locked = [&]() -> nvfp4_selector_device_sample_entry * {
+        for (const auto & entry : bank.entries) {
+            if (entry && entry->matches(slice_index, sample_nb, sample_phase, (int32_t) src_tensor->type, src_slice, imatrix_row, tune_x_mul)) {
+                return entry.get();
+            }
+        }
+        return nullptr;
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(bank.mutex);
+        if (auto * hit = find_locked()) {
+            ++bank.hits;
+            return publish(*hit);
+        }
+        ++bank.misses;
     }
 
+    // Build the sample without holding the bank mutex. Several patch workers
+    // run concurrently and they share one bank now, so holding the lock across
+    // the gather and the upload would serialise them. Two workers racing on the
+    // same key just build it twice and the loser's copy is dropped below, which
+    // is far cheaper than funnelling every miss through one lock.
     auto entry = std::make_unique<nvfp4_selector_device_sample_entry>();
     entry->slice_index = slice_index;
     entry->sample_nb = sample_nb;
@@ -4752,6 +4959,14 @@ static bool nvfp4_selector_get_device_sample(
     entry->source_ptr = src_slice;
     entry->imatrix_ptr = imatrix_row;
     entry->tune_x_mul = tune_x_mul;
+
+    // x plus the optional scaled copy and the optional imatrix weights, all
+    // sample_nb * SELECTOR_WEIGHT_SAMPLE_BLOCK_SIZE floats wide on device.
+    const int64_t sample_floats = sample_nb * SELECTOR_WEIGHT_SAMPLE_BLOCK_SIZE;
+    const bool need_tune_x = std::fabs(tune_x_mul - 1.0f) > 1e-12f;
+    entry->bytes =
+        (size_t) sample_floats * sizeof(float) *
+        (size_t) (1 + (need_tune_x ? 1 : 0) + (imatrix_row != nullptr ? 1 : 0));
 
     if (!nvfp4_sample_cache_cuda_create(
             src_slice,
@@ -4771,16 +4986,19 @@ static bool nvfp4_selector_get_device_sample(
         return false;
     }
 
-    out.x_device = entry->x_device;
-    out.tune_x_device = entry->tune_x_device;
-    out.qw_device = entry->qw_device;
-    out.n_device = entry->n_device;
-    out.x_scale = quant_tensor_scale;
-    const bool ok = out.x_device != nullptr && out.tune_x_device != nullptr && out.n_device == sample_nb * SELECTOR_WEIGHT_SAMPLE_BLOCK_SIZE;
-    if (ok) {
-        binding.device_samples->entries.push_back(std::move(entry));
+    std::lock_guard<std::mutex> lock(bank.mutex);
+    if (auto * raced = find_locked()) {
+        // Another worker published the same sample while this one was building
+        // it. Keep the resident copy so both views point at the same buffers.
+        return publish(*raced);
     }
-    return ok;
+    if (!publish(*entry)) {
+        return false;
+    }
+    bank.evict_to_budget(entry->bytes);
+    bank.bytes += entry->bytes;
+    bank.entries.push_back(std::move(entry));
+    return true;
 }
 
 static bool nvfp4_selector_quantize_binding(
@@ -4812,6 +5030,15 @@ static bool nvfp4_selector_quantize_binding(
         rsf_record->rsf_changed = rsf_record->rsf_changed || std::fabs(safe_mul - 1.0f) > 1e-6f;
     };
 
+    bool has_shared_moe_tune = false;
+    nvfp4_cuda_tune_result shared_moe_tune = {
+        NVFP4_A0,
+        NVFP4_B0,
+        1.0f,
+        cfg,
+        1,
+    };
+
     auto prepare = [&](const quantize_binding_shape_t & shape) -> bool {
         direct_runtime_patch = direct_runtime_patch && !shape.sample_only;
         if (nvfp4_cfg_has_rsf(cfg) && binding.quant_tensor_scales.size() == (size_t) shape.n_slices) {
@@ -4841,6 +5068,61 @@ static bool nvfp4_selector_quantize_binding(
         } else {
             out_bytes.resize((size_t) shape.n_slices * shape.out_slice_bytes);
         }
+
+        // For 3D MoE tensors in tensor-level RSF/autotune mode (not explicit expert/slice RSF),
+        // run ONE stratified multi-expert autotune across all slices instead of repeating per expert.
+        has_shared_moe_tune = false;
+        const int rsf_mode = nvfp4_cfg_has_rsf(cfg) ? nvfp4_cfg_rsf_mode(cfg) : NVFP4_CUDA_RSF_MODE_TENSOR;
+        if (shape.n_slices > 1 &&
+                rsf_mode != NVFP4_CUDA_RSF_MODE_EXPERT &&
+                rsf_mode != NVFP4_CUDA_RSF_MODE_SLICE) {
+            const int64_t target_total_nb = sample_blocks_override > 0
+                ? std::min<int64_t>(sample_blocks_override, 8192)
+                : 8192;
+            const int64_t per_slice_nb = std::max<int64_t>(1, target_total_nb / shape.n_slices);
+            std::vector<float> agg_x;
+            std::vector<float> agg_qw;
+            agg_x.reserve((size_t) (shape.n_slices * per_slice_nb * QK_NVFP4));
+            bool all_have_qw = true;
+            bool sample_ok = true;
+            for (int64_t s = 0; s < shape.n_slices; ++s) {
+                selector_source_slice_view sv;
+                std::vector<float> sx;
+                std::vector<float> sqw;
+                if (!selector_prepare_sample(binding, s, sx, sqw, sv, per_slice_nb, sample_phase, 1)) {
+                    sample_ok = false;
+                    break;
+                }
+                const float inv_s =
+                    std::isfinite(sv.x_scale) && sv.x_scale > 0.0f && std::fabs(sv.x_scale - 1.0f) > 1e-12f
+                    ? 1.0f / sv.x_scale
+                    : 1.0f;
+                const size_t base_sz = agg_x.size();
+                agg_x.resize(base_sz + sx.size());
+                if (inv_s != 1.0f) {
+                    for (size_t k = 0; k < sx.size(); ++k) {
+                        agg_x[base_sz + k] = sx[k] * inv_s;
+                    }
+                } else {
+                    std::memcpy(agg_x.data() + base_sz, sx.data(), sx.size() * sizeof(float));
+                }
+                if (sqw.size() == sx.size()) {
+                    agg_qw.insert(agg_qw.end(), sqw.begin(), sqw.end());
+                } else {
+                    all_have_qw = false;
+                }
+            }
+            if (sample_ok && !agg_x.empty()) {
+                shared_moe_tune = { NVFP4_A0, NVFP4_B0, 1.0f, cfg, 1 };
+                has_shared_moe_tune = nvfp4_autotune_cuda_cfg(
+                        agg_x.data(),
+                        (all_have_qw && agg_qw.size() == agg_x.size()) ? agg_qw.data() : nullptr,
+                        (int64_t) agg_x.size(),
+                        &cfg,
+                        &shared_moe_tune,
+                        nullptr);
+            }
+        }
         return true;
     };
 
@@ -4853,14 +5135,14 @@ static bool nvfp4_selector_quantize_binding(
         if (sample_only) {
             nvfp4_selector_device_sample_view device_sample;
             if (nvfp4_selector_get_device_sample(binding, i03, sample_nb_for_bytes, sample_phase, stream_key, device_sample)) {
-                nvfp4_cuda_tune_result tune = {
+                nvfp4_cuda_tune_result tune = has_shared_moe_tune ? shared_moe_tune : nvfp4_cuda_tune_result{
                     NVFP4_A0,
                     NVFP4_B0,
                     1.0f,
                     cfg,
                     1,
                 };
-                if (nvfp4_autotune_cuda_cfg(
+                if (has_shared_moe_tune || nvfp4_autotune_cuda_cfg(
                         device_sample.tune_x_device,
                         device_sample.qw_device,
                         device_sample.n_device,
@@ -4905,9 +5187,10 @@ static bool nvfp4_selector_quantize_binding(
         selector_source_slice_view source_view;
         std::vector<float> sample_x;
         std::vector<float> sample_qw;
+        const int64_t host_sample_blocks = shape.sample_only ? shape.sample_nb_for_bytes : sample_blocks_override;
         if (!selector_prepare_sample(
                 binding, i03, sample_x, sample_qw, source_view,
-                sample_blocks_override, sample_phase, shape.host_threads)) {
+                host_sample_blocks, sample_phase, shape.host_threads)) {
             fprintf(stderr,
                 "%s: failed preparing selector sample for %s slice=%" PRId64 " source_type=%s rows=%" PRId64 " cols=%" PRId64 " sample_blocks=%" PRId64 " phase=%" PRId64 "\n",
                 __func__,
@@ -4916,49 +5199,51 @@ static bool nvfp4_selector_quantize_binding(
                 ggml_type_name(binding.source->type),
                 nrows,
                 n_per_row,
-                sample_blocks_override,
+                host_sample_blocks,
                 sample_phase);
             acc.ok = false;
             return;
         }
         const float * imatrix_slice = binding.imatrix_row ? (binding.imatrix_row + i03 * n_per_row) : nullptr;
 
-        nvfp4_cuda_tune_result tune = {
+        nvfp4_cuda_tune_result tune = has_shared_moe_tune ? shared_moe_tune : nvfp4_cuda_tune_result{
             NVFP4_A0,
             NVFP4_B0,
             1.0f,
             cfg,
             1,
         };
-        const float sample_inv_scale =
-            std::isfinite(source_view.x_scale) && source_view.x_scale > 0.0f &&
-            std::fabs(source_view.x_scale - 1.0f) > 1e-12f
-            ? 1.0f / source_view.x_scale
-            : 1.0f;
-        std::vector<float> tune_x;
-        const float * tune_x_ptr = sample_x.data();
-        if (sample_inv_scale != 1.0f) {
-            tune_x.resize(sample_x.size());
-            for (size_t i = 0; i < sample_x.size(); ++i) {
-                tune_x[i] = sample_x[i] * sample_inv_scale;
+        if (!has_shared_moe_tune) {
+            const float sample_inv_scale =
+                std::isfinite(source_view.x_scale) && source_view.x_scale > 0.0f &&
+                std::fabs(source_view.x_scale - 1.0f) > 1e-12f
+                ? 1.0f / source_view.x_scale
+                : 1.0f;
+            std::vector<float> tune_x;
+            const float * tune_x_ptr = sample_x.data();
+            if (sample_inv_scale != 1.0f) {
+                tune_x.resize(sample_x.size());
+                for (size_t i = 0; i < sample_x.size(); ++i) {
+                    tune_x[i] = sample_x[i] * sample_inv_scale;
+                }
+                tune_x_ptr = tune_x.data();
             }
-            tune_x_ptr = tune_x.data();
-        }
-        if (!nvfp4_autotune_cuda_cfg(tune_x_ptr, sample_qw.empty() ? nullptr : sample_qw.data(), (int64_t) sample_x.size(), &cfg, &tune, stream_key)) {
-            fprintf(stderr,
-                "%s: CUDA encoder search failed for %s slice=%" PRId64 " sample_elems=%zu sample_qw=%s choose46=%d refit=%d compand=%d cap6=%.1f cap4=%.1f\n",
-                __func__,
-                binding.name.c_str(),
-                i03,
-                sample_x.size(),
-                sample_qw.empty() ? "no" : "yes",
-                cfg.choose46_mode,
-                cfg.refit_iters,
-                cfg.use_compand_sat,
-                (double) cfg.cap_m6,
-                (double) cfg.cap_m4);
-            acc.ok = false;
-            return;
+            if (!nvfp4_autotune_cuda_cfg(tune_x_ptr, sample_qw.empty() ? nullptr : sample_qw.data(), (int64_t) sample_x.size(), &cfg, &tune, stream_key)) {
+                fprintf(stderr,
+                    "%s: CUDA encoder search failed for %s slice=%" PRId64 " sample_elems=%zu sample_qw=%s choose46=%d refit=%d compand=%d cap6=%.1f cap4=%.1f\n",
+                    __func__,
+                    binding.name.c_str(),
+                    i03,
+                    sample_x.size(),
+                    sample_qw.empty() ? "no" : "yes",
+                    cfg.choose46_mode,
+                    cfg.refit_iters,
+                    cfg.use_compand_sat,
+                    (double) cfg.cap_m6,
+                    (double) cfg.cap_m4);
+                acc.ok = false;
+                return;
+            }
         }
 
         const float tuned_x_scale =
@@ -5331,6 +5616,9 @@ static nvfp4_cuda_runtime_cfg selector_cfg_without_rsf(nvfp4_cuda_runtime_cfg cf
 }
 
 static nvfp4_cuda_runtime_cfg selector_cfg_with_rsf(nvfp4_cuda_runtime_cfg cfg, int rsf_mode, int rsf_depth) {
+    if (rsf_mode == NVFP4_RSF_MODE_OFF) {
+        return cfg;
+    }
     cfg.reserved_i32 |= NVFP4_CUDA_FLAG_RSF;
     nvfp4_cfg_set_rsf_mode(cfg, rsf_mode);
     nvfp4_cfg_set_rsf_depth(cfg, rsf_depth);
@@ -6438,7 +6726,36 @@ static bool selector_choose_policy(
     }
 
     const int32_t n_layer = selector_detect_n_layer(seed_tmap);
-    std::vector<std::string> tensor_names = selector_build_stress_tensors(seed_tmap, n_layer);
+    int32_t mtp_first_layer = n_layer;
+    for (const auto & kv : seed_tmap) {
+        if (kv.first.find(".nextn.") != std::string::npos) {
+            const int32_t layer = selector_parse_layer(kv.first);
+            if (layer >= 0 && layer < mtp_first_layer) {
+                mtp_first_layer = layer;
+            }
+        }
+    }
+    if (seed_ml.metadata != nullptr) {
+        const int64_t arch_key = gguf_find_key(seed_ml.metadata, "general.architecture");
+        if (arch_key >= 0 && gguf_get_kv_type(seed_ml.metadata, arch_key) == GGUF_TYPE_STRING) {
+            const std::string nextn_key = std::string(gguf_get_val_str(seed_ml.metadata, arch_key)) + ".nextn_predict_layers";
+            const int64_t nextn_id = gguf_find_key(seed_ml.metadata, nextn_key.c_str());
+            if (nextn_id >= 0) {
+                int32_t n_nextn = 0;
+                const auto kv_type = gguf_get_kv_type(seed_ml.metadata, nextn_id);
+                if (kv_type == GGUF_TYPE_UINT32) {
+                    n_nextn = (int32_t) gguf_get_val_u32(seed_ml.metadata, nextn_id);
+                } else if (kv_type == GGUF_TYPE_INT32) {
+                    n_nextn = gguf_get_val_i32(seed_ml.metadata, nextn_id);
+                }
+                if (n_nextn > 0 && n_layer > n_nextn) {
+                    mtp_first_layer = std::min(mtp_first_layer, n_layer - n_nextn);
+                }
+            }
+        }
+    }
+    const int32_t n_layer_trunk = std::max<int32_t>(1, mtp_first_layer);
+    std::vector<std::string> tensor_names = selector_build_stress_tensors(seed_tmap, n_layer_trunk);
     const int64_t max_tensors = std::max<int64_t>(1, selector_control_i64("MAX_TENSORS", 24));
     if ((int64_t) tensor_names.size() > max_tensors) {
         tensor_names.resize((size_t) max_tensors);
@@ -6452,6 +6769,11 @@ static bool selector_choose_policy(
     std::vector<size_t> stress_binding_indices;
     const float selector_correction_denom =
         (float) selector_control_f64("CORRECTION_DENOM", NVFP4_SELECTOR_CORRECTION_DENOM_DEFAULT);
+    // One bank for every binding: samples are keyed by source pointer and
+    // sampling parameters, so sharing costs nothing and lets the byte budget
+    // apply to the run as a whole rather than per tensor.
+    auto shared_device_sample_bank = std::make_shared<nvfp4_selector_device_sample_bank>();
+    shared_device_sample_bank->budget_bytes = selector_device_sample_budget_bytes();
     for (const auto & kv : seed_tmap) {
         const std::string & tname = kv.first;
         ggml_tensor * target_tensor = kv.second;
@@ -6478,7 +6800,11 @@ static bool selector_choose_policy(
             continue;
         }
         b.layer = selector_parse_layer(tname);
-        b.bucket = selector_layer_bucket(b.layer, n_layer);
+        if (tname.find(".nextn.") != std::string::npos ||
+                (b.layer >= 0 && b.layer >= mtp_first_layer)) {
+            continue;
+        }
+        b.bucket = selector_layer_bucket(b.layer, n_layer_trunk);
         b.target = target_tensor;
         if (is_mxfp6_target) {
             const std::string scale_name = llama_nvfp4_scale_tensor_name(tname);
@@ -6515,7 +6841,7 @@ static bool selector_choose_policy(
             }
         }
         b.source = src_tensor;
-        b.device_samples = std::make_shared<nvfp4_selector_device_sample_bank>();
+        b.device_samples = shared_device_sample_bank;
         b.imatrix_row = imatrix_row;
         b.source_tensor_scale = src_tensor->type == GGML_TYPE_NVFP4 ? gguf_get_nvfp4_tensor_scale(src_ml.metadata, tname.c_str()) : 1.0f;
         if (src_tensor->type != GGML_TYPE_NVFP4) {
@@ -6537,20 +6863,41 @@ static bool selector_choose_policy(
     }
 
     auto clear_selector_cuda_caches = [&](bool clear_device_samples) {
-        if (clear_device_samples) {
-            for (auto & b : all_bindings) {
-                if (b.device_samples) {
-                    std::lock_guard<std::mutex> lock(b.device_samples->mutex);
-                    b.device_samples->entries.clear();
-                }
-            }
+        if (clear_device_samples && shared_device_sample_bank) {
+            std::lock_guard<std::mutex> lock(shared_device_sample_bank->mutex);
+            shared_device_sample_bank->entries.clear();
+            shared_device_sample_bank->bytes = 0;
         }
         nvfp4_clear_cuda_stream_cache();
     };
-    const bool keep_device_sample_cache =
-        selector_control_i64("KEEP_DEVICE_SAMPLE_CACHE", 0) != 0;
+    // Policy scopes no longer drop the weight samples. They are policy
+    // independent, so dropping them forced every candidate to rebuild the same
+    // data; the bank's byte budget bounds residency instead. Only a genuine
+    // teardown or an out-of-memory retry clears them outright.
     auto finish_selector_cuda_policy_scope = [&]() {
-        clear_selector_cuda_caches(!keep_device_sample_cache);
+        clear_selector_cuda_caches(false);
+    };
+    auto report_device_sample_bank = [&](const char * stage) {
+        if (!shared_device_sample_bank) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(shared_device_sample_bank->mutex);
+        const uint64_t hits = shared_device_sample_bank->hits;
+        const uint64_t misses = shared_device_sample_bank->misses;
+        const uint64_t total = hits + misses;
+        if (total == 0) {
+            return;
+        }
+        fprintf(stderr,
+            "%s: selector device weight-sample bank after %s: hit=%.1f%% (%llu/%llu) resident=%.2f GiB budget=%.2f GiB evicted=%llu\n",
+            __func__,
+            stage,
+            100.0 * (double) hits / (double) total,
+            (unsigned long long) hits,
+            (unsigned long long) total,
+            (double) shared_device_sample_bank->bytes / (1024.0 * 1024.0 * 1024.0),
+            (double) shared_device_sample_bank->budget_bytes / (1024.0 * 1024.0 * 1024.0),
+            (unsigned long long) shared_device_sample_bank->evictions);
     };
 
     selector_restore_counters runtime_restore_counters;
@@ -7337,6 +7684,7 @@ static bool selector_choose_policy(
         }
     }
     note_skip_remaining("stage-a");
+    report_device_sample_bank("stage-a");
 
     std::sort(policies.begin(), policies.end(), selector_policy_proxy_less);
 
@@ -7635,6 +7983,7 @@ static bool selector_choose_policy(
             eval_dedup_skipped);
     }
     note_skip_remaining("stage-b start");
+    report_device_sample_bank("survey");
     const bool run_stageb_eval = want_measured_eval && !skip_remaining_tuning;
     if (run_stageb_eval) {
         full_quant_eta_total = (int64_t) eval_policy_indices.size() + 2;
@@ -7678,7 +8027,16 @@ static bool selector_choose_policy(
                 __func__,
                 (double) cuda_free / (1024.0 * 1024.0 * 1024.0),
                 (double) cuda_total / (1024.0 * 1024.0 * 1024.0));
-            if (selector_reset_cuda_device(0)) {
+            // Encoder and proxy workspaces are allocated on whichever device
+            // the worker thread was bound to, so a layer-split run leaves
+            // reclaimable memory on every device, not just the one the logits
+            // buffer will live on.
+            bool any_reset = false;
+            const int reset_device_count = ggml_backend_cuda_get_device_count();
+            for (int reset_device = 0; reset_device < reset_device_count; ++reset_device) {
+                any_reset = selector_reset_cuda_device(reset_device) || any_reset;
+            }
+            if (any_reset) {
                 ggml_backend_cuda_get_device_memory(0, &cuda_free, &cuda_total);
             }
         }
@@ -8317,6 +8675,37 @@ static bool selector_choose_policy(
             kld_metric_threads);
         full_quant_eta_done = 1;
         update_full_quant_eta("selector-stage-b-baseline-kld", true);
+        // Screening budget for stage-b early abort. Every candidate is scored on
+        // a fraction of the chunks first; a candidate already well behind the
+        // best full-eval result is dropped without spending the rest of the
+        // budget. Set the divisor to 0 or 1 to score every candidate on
+        // everything.
+        const int64_t stageb_screen_div =
+            std::max<int64_t>(0, selector_control_i64("STAGEB_SCREEN_DIV", 8));
+        selector_kld_subset kld_screen = kld_budget;
+        if (stageb_screen_div > 1) {
+            kld_screen.n_chunk = (int32_t) std::max<int64_t>(1, kld_budget.n_chunk / stageb_screen_div);
+        }
+        // A one- or two-chunk screen is noise, not evidence; below this many
+        // chunks the screen is skipped and every candidate gets the full budget.
+        constexpr int32_t stageb_screen_min_chunks = 4;
+        const bool stageb_screen_enabled =
+            stageb_screen_div > 1 &&
+            kld_screen.n_chunk >= stageb_screen_min_chunks &&
+            kld_screen.n_chunk < kld_budget.n_chunk;
+        // A candidate is dropped only when it is worse than the best full-eval
+        // candidate by more than this, relative, with an absolute floor so the
+        // margin cannot collapse when the leader's score is near zero. The
+        // screening score comes from a fraction of the chunks so it is noisier
+        // than the full score, and the margin has to cover that noise: too
+        // tight and a winner gets discarded on sampling luck, which fails quietly.
+        const double stageb_screen_margin =
+            std::max(0.0, selector_control_f64("STAGEB_SCREEN_MARGIN", 0.25));
+        constexpr double stageb_screen_margin_abs = 0.05;
+        selector_derived_metrics baseline_screen_eval;
+        bool has_screen_baseline = false;
+        double best_screen_score = std::numeric_limits<double>::infinity();
+        size_t stageb_screen_rejected = 0;
         const nlohmann::ordered_json baseline_cache_key = make_stageb_baseline_key();
         selector_stageb_cache_entry cached_baseline;
         if (stageb_result_cache.find(baseline_cache_key, "seed_keep", cached_baseline)) {
@@ -8361,6 +8750,33 @@ static bool selector_choose_policy(
                 has_holdout_eval ? &baseline_holdout_eval : nullptr,
                 baseline_rank.pass,
                 baseline_rank.score);
+        }
+
+        // The screening score must be ranked against a baseline measured on the
+        // same chunk subset; comparing a partial-budget score against the full
+        // baseline would bias every candidate the same direction and make the
+        // margin meaningless.
+        if (stageb_screen_enabled) {
+            selector_kld_metrics baseline_screen_km;
+            if (selector_eval_kld_subset(
+                    lctx, kld_screen, params.n_batch, baseline_screen_km, true,
+                    "selector stage-b baseline screen kld")) {
+                stageb_runtime_decoded = true;
+                baseline_screen_eval = selector_derive_metrics(baseline_screen_km);
+                has_screen_baseline = baseline_screen_eval.ok;
+            }
+            if (!has_screen_baseline) {
+                fprintf(stderr,
+                    "%s: selector stage-b screening baseline unavailable; scoring every candidate on the full budget\n",
+                    __func__);
+            } else {
+                fprintf(stderr,
+                    "%s: selector stage-b screening enabled chunks=%d of %d margin=%.3f\n",
+                    __func__,
+                    kld_screen.n_chunk,
+                    kld_budget.n_chunk,
+                    stageb_screen_margin);
+            }
         }
 
         const std::string baseline_main_summary =
@@ -8822,6 +9238,64 @@ static bool selector_choose_policy(
                 continue;
             }
 
+            // Screening pass. The model is already patched for this policy, so
+            // a partial-budget score costs only the chunks it reads. A policy
+            // that is clearly behind the best full-eval result here is not going
+            // to overtake it on the remaining chunks, so drop it now.
+            double policy_screen_score = std::numeric_limits<double>::infinity();
+            if (stageb_screen_enabled && has_screen_baseline) {
+                selector_kld_metrics screen_km;
+                const std::string policy_screen_kld_label =
+                    "selector stage-b policy=" + policy.name + " screen kld";
+                if (!selector_eval_kld_subset(
+                        lctx, kld_screen, params.n_batch, screen_km, true,
+                        policy_screen_kld_label)) {
+                    restore_all();
+                    return false;
+                }
+                stageb_runtime_decoded = true;
+                const selector_derived_metrics screen_dm = selector_derive_metrics(screen_km);
+                if (screen_dm.ok) {
+                    policy_screen_score = selector_rank_policy_metrics(
+                        screen_dm,
+                        nullptr,
+                        baseline_screen_eval,
+                        nullptr,
+                        rank_cfg).score;
+                }
+
+                const bool have_reference = std::isfinite(best_screen_score);
+                const double reject_at = have_reference
+                    ? best_screen_score + std::max(std::fabs(best_screen_score) * stageb_screen_margin, stageb_screen_margin_abs)
+                    : std::numeric_limits<double>::infinity();
+                if (have_reference && std::isfinite(policy_screen_score) && policy_screen_score > reject_at) {
+                    fprintf(stderr,
+                        "selector stage-b screen reject policy=%s screen_score=%.6f best_screen=%.6f reject_above=%.6f chunks=%d\n",
+                        policy.name.c_str(),
+                        policy_screen_score,
+                        best_screen_score,
+                        reject_at,
+                        kld_screen.n_chunk);
+                    // Deliberately leave policy.measured at its default, not at
+                    // the screening metrics. Those were computed over a fraction
+                    // of the chunks, and several consumers - selector_find_rsf_base_policy
+                    // among them - filter on measured.ok alone without looking at
+                    // the score. Publishing partial-budget metrics there would let
+                    // a dropped candidate act as the reference a full-budget
+                    // candidate is compared against, on a different chunk count.
+                    policy.measured = {};
+                    policy.measured_pass = false;
+                    policy.measured_score = std::numeric_limits<double>::infinity();
+                    ++stageb_screen_rejected;
+                    finish_selector_cuda_policy_scope();
+                    finish_stageb_policy_unit("selector-stage-b-policy-screened", true);
+                    if (note_skip_remaining("stage-b")) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
             selector_kld_metrics km;
             const std::string policy_search_kld_label =
                 "selector stage-b policy=" + policy.name + " search kld";
@@ -8833,6 +9307,11 @@ static bool selector_choose_policy(
             }
             stageb_runtime_decoded = true;
             policy.measured = selector_derive_metrics(km);
+            // Only candidates that went the full distance update the screening
+            // reference, so it always describes the same chunk subset.
+            if (std::isfinite(policy_screen_score) && policy_screen_score < best_screen_score) {
+                best_screen_score = policy_screen_score;
+            }
             if (holdout_budget && has_holdout_eval) {
                 selector_kld_metrics km_holdout;
                 const std::string policy_validation_kld_label =
@@ -8887,6 +9366,16 @@ static bool selector_choose_policy(
                 break;
             }
         }
+        if (stageb_screen_rejected > 0) {
+            fprintf(stderr,
+                "%s: selector stage-b screening dropped %zu of %zu candidate(s) after %d of %d chunks\n",
+                __func__,
+                stageb_screen_rejected,
+                eval_policy_indices.size(),
+                kld_screen.n_chunk,
+                kld_budget.n_chunk);
+        }
+        report_device_sample_bank("stage-b");
     } else if (!stageb_cache_only_eval) {
         for (auto & policy : policies) {
             policy.measured_pass = !policy.proxy_rejected;
@@ -10104,8 +10593,8 @@ static bool selector_choose_policy(
             s.layer = b.layer;
             s.binding_index = &b - all_bindings.data();
             s.target_nbytes = b.target_nbytes;
-            s.best_candidate_type = candidate_types.empty() ? GGML_TYPE_Q8_0 : candidate_types.front();
-            s.best_candidate_nbytes = quantize_tensor_nbytes_as_type(b.source, s.best_candidate_type);
+            s.best_candidate_type = GGML_TYPE_COUNT;
+            s.best_candidate_nbytes = 0;
             s.bf16_nbytes = quantize_tensor_nbytes_as_type(b.source, GGML_TYPE_BF16);
             const selector_proxy_metrics proxy_metrics =
                 selector_proxy_score(tensor_sq, tensor_abs, tensor_max, tensor_n);
@@ -10389,15 +10878,28 @@ static bool selector_choose_policy(
 	            return values[idx];
 	        };
 	        std::vector<double> proxy_scores;
+	        std::unordered_map<int, std::vector<double>> class_proxy_scores;
 	        proxy_scores.reserve(sens.size());
 	        for (const auto & s : sens) {
 	            proxy_scores.push_back(s.proxy_score);
+	            class_proxy_scores[(int) s.cls].push_back(s.proxy_score);
 	        }
 	        const double candidate_proxy_p50 = proxy_quantile(proxy_scores, 0.50);
 	        const double candidate_proxy_p75 = proxy_quantile(proxy_scores, 0.75);
+	        std::unordered_map<int, double> class_p50_map;
+	        for (const auto & kv : class_proxy_scores) {
+	            if (kv.second.size() >= 4) {
+	                class_p50_map[kv.first] = proxy_quantile(kv.second, 0.50);
+	            }
+	        }
         const double candidate_proxy_floor = std::max(candidate_min_error, candidate_proxy_p50 * candidate_outlier_ratio);
         for (auto & s : sens) {
-            const double role_gate = candidate_proxy_floor * selector_tensor_role_gate_mul(s.name, s.cls);
+            const auto cit = class_p50_map.find((int) s.cls);
+            const double base_p50 = cit != class_p50_map.end()
+                ? std::min(candidate_proxy_p50, cit->second)
+                : candidate_proxy_p50;
+            const double class_floor = std::max(candidate_min_error, base_p50 * candidate_outlier_ratio);
+            const double role_gate = class_floor * selector_tensor_role_gate_mul(s.name, s.cls);
             s.suggested_gate_floor = std::max(candidate_min_error, role_gate);
             s.suggested_error_ratio =
                 s.suggested_gate_floor > 0.0 ? s.proxy_score / s.suggested_gate_floor : 0.0;
@@ -11122,6 +11624,27 @@ static bool parse_mixed_format_policy(const char * value, int32_t & out) {
         out = LLAMA_NV4MX6_POLICY_BF16_MX6_SSE;
         return true;
     }
+    if (striequals(v.c_str(), "nv4_promote_mx8") ||
+            striequals(v.c_str(), "promote_mxfp8") ||
+            striequals(v.c_str(), "nvfp4_mxfp8")) {
+        out = LLAMA_NV4MX6_POLICY_NV4_PROMOTE_MX8;
+        return true;
+    }
+    if (striequals(v.c_str(), "mx8_demote_nv4") ||
+            striequals(v.c_str(), "mxfp8_primary") ||
+            striequals(v.c_str(), "mxfp8_nvfp4") ||
+            striequals(v.c_str(), "demote_mx8_nv4")) {
+        out = LLAMA_NV4MX6_POLICY_MX8_DEMOTE_NV4;
+        return true;
+    }
+    if (striequals(v.c_str(), "bf16_mx8") || striequals(v.c_str(), "bf16_to_mxfp8")) {
+        out = LLAMA_NV4MX6_POLICY_BF16_MX8;
+        return true;
+    }
+    if (striequals(v.c_str(), "bf16_mx8_sse") || striequals(v.c_str(), "bf16_to_mxfp8_sse")) {
+        out = LLAMA_NV4MX6_POLICY_BF16_MX8_SSE;
+        return true;
+    }
     return false;
 }
 
@@ -11218,9 +11741,16 @@ int llama_quantize(int argc, char ** argv) {
             if (token.empty()) {
                 continue;
             }
+            if (striequals(token.c_str(), "none") || striequals(token.c_str(), "off")) {
+                selector_candidate_types_cli = "none";
+                return;
+            }
             const ggml_type type = parse_ggml_type(token.c_str());
             if (type == GGML_TYPE_COUNT || type == GGML_TYPE_NVFP4) {
                 usage(argv[0]);
+            }
+            if (selector_candidate_types_cli == "none") {
+                selector_candidate_types_cli.clear();
             }
             if (!selector_candidate_types_cli.empty()) {
                 selector_candidate_types_cli.push_back(',');
@@ -11430,13 +11960,13 @@ int llama_quantize(int argc, char ** argv) {
             } else {
                 usage(argv[0]);
             }
-        } else if (strcmp(arg_name, "--mixed-mx6-penalty") == 0) {
+        } else if (strcmp(arg_name, "--mixed-mx6-penalty") == 0 || strcmp(arg_name, "--mixed-mx8-penalty") == 0) {
             if (arg_idx < argc-1) {
                 params.nv4mx6_mx6_penalty = std::max(0.0f, std::strtof(argv[++arg_idx], nullptr));
             } else {
                 usage(argv[0]);
             }
-        } else if (strcmp(arg_name, "--mixed-bf16-mx6-threshold") == 0) {
+        } else if (strcmp(arg_name, "--mixed-bf16-mx6-threshold") == 0 || strcmp(arg_name, "--mixed-bf16-mx8-threshold") == 0) {
             if (arg_idx < argc-1) {
                 params.nv4mx6_bf16_mx6_max_sse_ratio = std::max(0.0f, std::strtof(argv[++arg_idx], nullptr));
             } else {
@@ -11516,6 +12046,24 @@ int llama_quantize(int argc, char ** argv) {
             }
         } else if (strcmp(arg_name, "--nvfp4-selector-skip-remaining") == 0) {
             selector_skip_remaining = true;
+        } else if (strcmp(arg_name, "--nvfp4-selector-stageb-screen-div") == 0) {
+            if (arg_idx < argc-1) {
+                add_selector_control("STAGEB_SCREEN_DIV", argv[++arg_idx]);
+            } else {
+                usage(argv[0]);
+            }
+        } else if (strcmp(arg_name, "--nvfp4-selector-stageb-screen-margin") == 0) {
+            if (arg_idx < argc-1) {
+                add_selector_control("STAGEB_SCREEN_MARGIN", argv[++arg_idx]);
+            } else {
+                usage(argv[0]);
+            }
+        } else if (strcmp(arg_name, "--nvfp4-selector-device-sample-budget-mib") == 0) {
+            if (arg_idx < argc-1) {
+                add_selector_control("DEVICE_SAMPLE_BUDGET_MIB", argv[++arg_idx]);
+            } else {
+                usage(argv[0]);
+            }
         } else if (strcmp(arg_name, "--nvfp4-selector-stagea-sample-blocks") == 0) {
             if (arg_idx < argc-1) {
                 add_selector_control("STAGEA_SAMPLE_BLOCKS", argv[++arg_idx]);
@@ -12067,7 +12615,8 @@ int llama_quantize(int argc, char ** argv) {
             llama_model_kv_override kvo;
             std::strcpy(kvo.key, LLM_KV_QUANTIZE_IMATRIX_FILE);
             kvo.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-            strncpy(kvo.val_str, imatrix_file.c_str(), 127);
+            const std::string fname_imatrix = std::filesystem::path(imatrix_file).filename().string();
+            strncpy(kvo.val_str, fname_imatrix.c_str(), 127);
             kvo.val_str[127] = '\0';
             kv_overrides.emplace_back(std::move(kvo));
         }
@@ -12076,7 +12625,8 @@ int llama_quantize(int argc, char ** argv) {
             // TODO: list multiple datasets when there are more than one
             std::strcpy(kvo.key, LLM_KV_QUANTIZE_IMATRIX_DATASET);
             kvo.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
-            strncpy(kvo.val_str, imatrix_datasets[0].c_str(), 127);
+            const std::string fname_dataset = std::filesystem::path(imatrix_datasets[0]).filename().string();
+            strncpy(kvo.val_str, fname_dataset.c_str(), 127);
             kvo.val_str[127] = '\0';
             kv_overrides.emplace_back(std::move(kvo));
         }
@@ -12171,10 +12721,22 @@ int llama_quantize(int argc, char ** argv) {
     }
 
     const bool ftype_mixed_nvfp4_mxfp6 = ftype_is_mixed_nvfp4_mxfp6(ftype_str);
+    const bool ftype_mixed_nvfp4_mxfp8 = ftype_is_mixed_nvfp4_mxfp8(ftype_str);
+    const bool ftype_mixed_mxfp8_nvfp4 = ftype_is_mixed_mxfp8_nvfp4(ftype_str);
     if (ftype_mixed_nvfp4_mxfp6) {
         params.ftype = LLAMA_FTYPE_MOSTLY_NVFP4;
         if (params.nv4mx6_policy == LLAMA_NV4MX6_POLICY_OFF) {
             params.nv4mx6_policy = LLAMA_NV4MX6_POLICY_AUTO;
+        }
+    } else if (ftype_mixed_nvfp4_mxfp8) {
+        params.ftype = LLAMA_FTYPE_MOSTLY_NVFP4;
+        if (params.nv4mx6_policy == LLAMA_NV4MX6_POLICY_OFF) {
+            params.nv4mx6_policy = LLAMA_NV4MX6_POLICY_NV4_PROMOTE_MX8;
+        }
+    } else if (ftype_mixed_mxfp8_nvfp4) {
+        params.ftype = LLAMA_FTYPE_MOSTLY_MXFP8;
+        if (params.nv4mx6_policy == LLAMA_NV4MX6_POLICY_OFF) {
+            params.nv4mx6_policy = LLAMA_NV4MX6_POLICY_MX8_DEMOTE_NV4;
         }
     }
     if (selector_control_args_has("KLD_FILE") &&
@@ -12182,6 +12744,7 @@ int llama_quantize(int argc, char ** argv) {
             !selector_control_args_has("CANDIDATE_TYPES")) {
         add_selector_control_default(
             "CANDIDATE_TYPES",
+            ftype_mixed_nvfp4_mxfp8 ? "MXFP8" :
             ftype_mixed_nvfp4_mxfp6 ? "MXFP6_E2M3,Q5_0,Q4_K,Q5_K,Q6_K,Q8_0" : "Q5_0,Q4_K,Q5_K,Q6_K,Q8_0");
     }
     if (ftype_str == "Q2_K_RSF" ||
@@ -12230,6 +12793,19 @@ int llama_quantize(int argc, char ** argv) {
         }
     }
 
+    if (params.ftype == LLAMA_FTYPE_MOSTLY_MXFP8 || ftype_mixed_nvfp4_mxfp8 || ftype_mixed_mxfp8_nvfp4) {
+        if (params.token_embedding_type >= GGML_TYPE_COUNT) {
+            params.token_embedding_type = GGML_TYPE_MXFP8;
+        }
+        if (params.output_tensor_type >= GGML_TYPE_COUNT &&
+                (params.pure || ftype_mixed_nvfp4_mxfp8 || ftype_mixed_mxfp8_nvfp4)) {
+            params.output_tensor_type = GGML_TYPE_MXFP8;
+        }
+        if (params.mtp_tensor_type >= GGML_TYPE_COUNT) {
+            params.mtp_tensor_type = ftype_mixed_nvfp4_mxfp8 ? GGML_TYPE_NVFP4 : GGML_TYPE_MXFP8;
+        }
+    }
+
     const bool has_selector_kld =
         selector_control_args_has("KLD_FILE");
     if (params.ftype == LLAMA_FTYPE_MOSTLY_MXFP6_E2M3 && has_selector_kld) {
@@ -12270,8 +12846,17 @@ int llama_quantize(int argc, char ** argv) {
         }
     }
 
+    const std::vector<ggml_type> stage1_candidate_types = selector_type_list_from_control("CANDIDATE_TYPES");
+    const bool stage1_allows_k_quants =
+        !ftype_mixed_nvfp4_mxfp8 &&
+        (!selector_control_args_has("CANDIDATE_TYPES") ||
+         std::any_of(stage1_candidate_types.begin(), stage1_candidate_types.end(), [](ggml_type t) {
+             return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K ||
+                    t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q8_0;
+         }));
     if (selector_control_args_has("KLD_FILE") &&
             params.ftype == LLAMA_FTYPE_MOSTLY_NVFP4 &&
+            stage1_allows_k_quants &&
             !params.dry_run &&
             !params.keep_split &&
             !params.only_copy) {
@@ -12315,9 +12900,14 @@ int llama_quantize(int argc, char ** argv) {
         !params.dry_run &&
         !params.keep_split &&
         !params.only_copy;
+    const bool selector_no_candidate_types =
+        selector_control_args_has("CANDIDATE_TYPES") &&
+        stage1_candidate_types.empty() &&
+        selector_control_i64("RESCUE_TOP", 0) == 0;
     const bool selector_auto_rescue =
         selector_enabled &&
         !selector_only &&
+        !selector_no_candidate_types &&
         quantize_control_i64("LLAMA_NVFP4_AUTO_RESCUE", 0) != 0;
 
     llama_print_build_info();

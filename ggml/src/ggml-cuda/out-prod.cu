@@ -1,6 +1,8 @@
 #include "out-prod.cuh"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -39,8 +41,59 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const bool src1_T = ggml_is_transposed(src1);
     const cublasOperation_t src1_cublas_op =  src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
-    const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
+    int64_t                 ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
     GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
+    const int64_t min_lda = std::max<int64_t>(1, ne0);
+    const int64_t min_ldb = std::max<int64_t>(1, src1_T ? ne01 : ne1);
+    const int64_t min_ldc = std::max<int64_t>(1, ne0);
+    // A transpose through a singleton dimension can have equal byte strides
+    // in dimensions 0 and 1. ggml_is_transposed() cannot distinguish that
+    // degenerate view, and nb[1] is allowed to remain one element because no
+    // second logical row is addressable. cuBLAS still requires the declared
+    // leading dimension of the stored [n, 1] matrix to be at least n.
+    if (!src1_T && ne11 == 1 && ldb < min_ldb &&
+            nb10 == sizeof(float)) {
+        ldb = min_ldb;
+    }
+    if (lda < min_lda || ldb < min_ldb || ldc < min_ldc ||
+            lda > std::numeric_limits<int>::max() ||
+            ldb > std::numeric_limits<int>::max() ||
+            ldc > std::numeric_limits<int>::max()) {
+        GGML_ABORT(
+            "invalid CUDA OUT_PROD leading dimensions for %s: "
+            "src0=%s [%lld,%lld,%lld,%lld] "
+            "src1=%s [%lld,%lld,%lld,%lld] transposed=%d "
+            "dst=[%lld,%lld,%lld,%lld] "
+            "lda=%lld (min %lld), ldb=%lld (min %lld), "
+            "ldc=%lld (min %lld), "
+            "src1 strides=[%zu,%zu,%zu,%zu]",
+            dst->name,
+            src0->name,
+            (long long) ne00,
+            (long long) ne01,
+            (long long) ne02,
+            (long long) ne03,
+            src1->name,
+            (long long) ne10,
+            (long long) ne11,
+            (long long) ne12,
+            (long long) ne13,
+            src1_T ? 1 : 0,
+            (long long) ne0,
+            (long long) ne1,
+            (long long) ne2,
+            (long long) ne3,
+            (long long) lda,
+            (long long) min_lda,
+            (long long) ldb,
+            (long long) min_ldb,
+            (long long) ldc,
+            (long long) min_ldc,
+            nb10,
+            nb11,
+            nb12,
+            nb13);
+    }
 
     // data strides in dimensions 2/3
     const size_t s02 = nb02 / sizeof(float);

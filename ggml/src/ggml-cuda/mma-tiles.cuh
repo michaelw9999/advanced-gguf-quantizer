@@ -491,3 +491,33 @@ static inline void ggml_cuda_get_tensor_mxfp6_tiled(const ggml_tensor * tensor, 
         memcpy((char *) dst + plane * dst_plane_size, src_tiles + plane * src_plane_size, dst_plane_size);
     }
 }
+
+static inline GGML_HD int64_t ggml_cuda_mxfp6_e2m3_frags_per_row(int64_t ne0) {
+    return (ne0 + QK_MXFP6_E2M3 - 1) / QK_MXFP6_E2M3;
+}
+
+static inline GGML_HD uint32_t ggml_cuda_mxfp6_e2m3_codes_to_lanes(uint32_t packed) {
+    packed &= 0x00FFFFFFu;
+    return ((packed & 0x00003Fu) << 0) |
+           ((packed & 0x000FC0u) << 2) |
+           ((packed & 0x03F000u) << 4) |
+           ((packed & 0xFC0000u) << 6);
+}
+
+static inline GGML_HD uint32_t ggml_cuda_mxfp6_e2m3_frag_codes_to_lanes(
+        const tile_mxfp6_frag & frag, int row_in_tile, int pack_idx) {
+    const int lane = ((row_in_tile & 7) * 4) + (pack_idx & 3);
+    const uint32_t w0 = frag.lane[lane][0];
+    const uint32_t w1 = frag.lane[lane][1];
+    const uint32_t w2 = frag.lane[lane][2];
+    const uint32_t packed = (row_in_tile & 8) ?
+        ((pack_idx & 4) ? (w2 >> 8) : ((w0 >> 24) | (w1 << 8))) :
+        ((pack_idx & 4) ? ((w1 >> 16) | (w2 << 16)) : w0);
+    return ggml_cuda_mxfp6_e2m3_codes_to_lanes(packed);
+}
+
+static inline const float * ggml_cuda_mxfp6_e2m3_scale_ptr(const ggml_tensor * tensor) {
+    return tensor != nullptr && !ggml_is_scalar(tensor) && tensor->type == GGML_TYPE_F32 &&
+        tensor->data != nullptr && tensor->buffer != nullptr &&
+        !ggml_backend_buffer_is_host(tensor->buffer) ? (const float *) tensor->data : nullptr;
+}

@@ -4,6 +4,7 @@
 // breaking changes and C++ are allowed. everything here should be considered WIP
 
 #include "llama.h"
+#include "llama-arch.h"
 
 #include <cstdint>
 #include <map>
@@ -89,6 +90,19 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+
+enum llama_pool_span_type {
+    LLAMA_POOL_SPAN_TYPE_DEFAULT                  = 0,
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL   = 1,
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
+    LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
+    LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4,
+};
+
+LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
+LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
+LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
+LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 
 // Set whether the context outputs nextn embeddings or not
 // If masked == true,  output the embeddings only for the tokens with batch.logits != 0

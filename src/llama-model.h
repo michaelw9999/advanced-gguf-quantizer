@@ -113,6 +113,7 @@ enum llm_type {
     LLM_TYPE_57B_A14B,
     LLM_TYPE_17B_16E, // llama4 Scout
     LLM_TYPE_17B_128E, // llama4 Maverick
+    LLM_TYPE_A3B,
     LLM_TYPE_A13B,
     LLM_TYPE_7B_A1B,
     LLM_TYPE_8B_A1B, // lfm2moe
@@ -216,6 +217,10 @@ struct llama_layer_nextn {
     struct ggml_tensor * shared_head_head_s    = nullptr;
     struct ggml_tensor * shared_head_head_in_s = nullptr;
     struct ggml_tensor * shared_head_norm      = nullptr;
+
+    struct ggml_tensor * hc_head_norm          = nullptr;
+    struct ggml_tensor * hc_head_down          = nullptr;
+    struct ggml_tensor * hc_head_up            = nullptr;
 };
 
 struct llama_layer {
@@ -265,6 +270,34 @@ struct llama_layer {
     struct ggml_tensor * wv_enc    = nullptr;
     struct ggml_tensor * wo_enc    = nullptr;
     struct ggml_tensor * wqkv_gate = nullptr;
+    struct ggml_tensor * wqkv_z    = nullptr;
+    struct ggml_tensor * ssm_beta_alpha_cat = nullptr;
+
+    // Hyper-Connections (Qwen4 / DSV4)
+    struct ggml_tensor * hc_attn_norm        = nullptr;
+    struct ggml_tensor * hc_attn_down        = nullptr;
+    struct ggml_tensor * hc_attn_up          = nullptr;
+    struct ggml_tensor * hc_attn_inject      = nullptr;
+    struct ggml_tensor * hc_attn_down_inject = nullptr;
+    struct ggml_tensor * hc_ffn_norm         = nullptr;
+    struct ggml_tensor * hc_ffn_down         = nullptr;
+    struct ggml_tensor * hc_ffn_up           = nullptr;
+    struct ggml_tensor * hc_ffn_inject       = nullptr;
+    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
+
+    // QSA / Lightning Indexer (Qwen4)
+    struct ggml_tensor * index_q_proj = nullptr;
+    struct ggml_tensor * index_k_proj = nullptr;
+    struct ggml_tensor * index_q_norm = nullptr;
+    struct ggml_tensor * index_k_norm = nullptr;
+
+    // Per-Layer Embeddings (Qwen4)
+    struct ggml_tensor * ple_key        = nullptr;
+    struct ggml_tensor * ple_value      = nullptr;
+    struct ggml_tensor * ple_norm_key   = nullptr;
+    struct ggml_tensor * ple_norm_query = nullptr;
+    struct ggml_tensor * ple_norm_conv  = nullptr;
+    struct ggml_tensor * ple_conv1d     = nullptr;
 
     // relative position bias
     struct ggml_tensor * attn_rel_b       = nullptr;
@@ -501,6 +534,31 @@ struct llama_layer {
 
     struct llama_layer_shortconv shortconv;
 
+    struct ggml_tensor * k_cache_s       = nullptr;
+    struct ggml_tensor * v_cache_s       = nullptr;
+
+    struct ggml_tensor * dflash_attn_conv_base = nullptr;
+    struct ggml_tensor * dflash_attn_conv_proj = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
+    struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
+
+    struct ggml_tensor * dflash_ctx_mix         = nullptr;
+    struct ggml_tensor * dflash_ctx_norm        = nullptr;
+    struct ggml_tensor * dflash_wk_ctx          = nullptr;
+    struct ggml_tensor * dflash_wv_ctx          = nullptr;
+    struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
+
+    struct ggml_tensor * lilicorr_attn_norm       = nullptr;
+    struct ggml_tensor * lilicorr_mlp_norm        = nullptr;
+    struct ggml_tensor * lilicorr_attn_in_proj    = nullptr;
+    struct ggml_tensor * lilicorr_attn_in_proj_b  = nullptr;
+    struct ggml_tensor * lilicorr_attn_out_proj   = nullptr;
+    struct ggml_tensor * lilicorr_attn_out_proj_b = nullptr;
+    struct ggml_tensor * lilicorr_mlp_0           = nullptr;
+    struct ggml_tensor * lilicorr_mlp_0_b         = nullptr;
+    struct ggml_tensor * lilicorr_mlp_2           = nullptr;
+    struct ggml_tensor * lilicorr_mlp_2_b         = nullptr;
+
     struct llama_layer_nextn nextn;
 };
 
@@ -517,6 +575,52 @@ struct llama_meta_device_get_split_state_userdata {
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
+struct llama_weight_scales {
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> scale;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> input_scale;
+
+    ggml_tensor * get(const ggml_tensor * w) const {
+        if (w == nullptr) {
+            return nullptr;
+        }
+        auto it = scale.find(w);
+        if (it == scale.end() && w->view_src) {
+            it = scale.find(w->view_src);
+            GGML_ASSERT(it == scale.end() || ggml_nelements(it->second) == 1);
+        }
+        return it == scale.end() ? nullptr : it->second;
+    }
+
+    ggml_tensor * get_input(const ggml_tensor * w) const {
+        if (w == nullptr) {
+            return nullptr;
+        }
+        auto it = input_scale.find(w);
+        if (it == input_scale.end() && w->view_src) {
+            it = input_scale.find(w->view_src);
+            GGML_ASSERT(it == input_scale.end() || ggml_nelements(it->second) == 1);
+        }
+        return it == input_scale.end() ? nullptr : it->second;
+    }
+};
+
+struct llama_rope_params {
+    int32_t n_rot      = 0; // 0 if the layer has no RoPE
+    int32_t n_offs     = 0; // first rotated dim in a cached K head
+    int32_t type       = LLAMA_ROPE_TYPE_NONE;
+    int32_t n_ctx_orig = 0;
+
+    float freq_base   = 0.0f;
+    float freq_scale  = 0.0f;
+    float ext_factor  = 0.0f;
+    float attn_factor = 0.0f;
+    float beta_fast   = 0.0f;
+    float beta_slow   = 0.0f;
+
+    ggml_tensor * factors = nullptr;
+    ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -525,6 +629,11 @@ struct llama_model {
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
+
+    llama_weight_scales w_scales;
+
+    bool attn_rot = true;
+    bool lid_k_hdmd() const { return false; }
 
     // for classifier models
     std::vector<std::string> classifier_labels;
@@ -559,9 +668,59 @@ struct llama_model {
     // gemma3n altup
     struct ggml_tensor * altup_proj           = nullptr;
     struct ggml_tensor * altup_unembd_proj    = nullptr;
-    struct ggml_tensor * per_layer_tok_embd   = nullptr;
-    struct ggml_tensor * per_layer_model_proj = nullptr;
-    struct ggml_tensor * per_layer_proj_norm  = nullptr;
+    struct ggml_tensor * per_layer_tok_embd   = nullptr; // gemma4 / qwen4exp
+    struct ggml_tensor * per_layer_tok_embd_s = nullptr; // qwen4exp
+    float                per_layer_tok_embd_scale = 1.0f; // qwen4exp
+
+    // eagle3 / dflash / dspark / lilicorr
+    struct ggml_tensor * fc   = nullptr;
+    struct ggml_tensor * d2t  = nullptr;
+    struct ggml_tensor * dspark_markov_w1       = nullptr;
+    struct ggml_tensor * dspark_markov_w2       = nullptr;
+    struct ggml_tensor * dspark_conf_proj       = nullptr;
+    struct ggml_tensor * dspark_conf_proj_b     = nullptr;
+    struct ggml_tensor * dspark_joint_proj      = nullptr;
+    struct ggml_tensor * dspark_joint_proj_b    = nullptr;
+    struct ggml_tensor * dspark_mask_embd       = nullptr;
+    struct ggml_tensor * dspark_markov_w2_b     = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_mix  = nullptr;
+    struct ggml_tensor * dspark_markov_ctx_norm = nullptr;
+    struct ggml_tensor * dflash_selector_prev   = nullptr;
+    struct ggml_tensor * dflash_selector_next   = nullptr;
+    struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * lilicorr_token_proj          = nullptr;
+    struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
+    struct ggml_tensor * lilicorr_pass_hidden_proj    = nullptr;
+    struct ggml_tensor * lilicorr_pass_hidden_proj_b  = nullptr;
+    struct ggml_tensor * lilicorr_feature_norm        = nullptr;
+    struct ggml_tensor * lilicorr_feature_norm_b      = nullptr;
+    struct ggml_tensor * lilicorr_feature_mlp_1       = nullptr;
+    struct ggml_tensor * lilicorr_feature_mlp_1_b     = nullptr;
+    struct ggml_tensor * lilicorr_feature_mlp_3       = nullptr;
+    struct ggml_tensor * lilicorr_feature_mlp_3_b     = nullptr;
+    struct ggml_tensor * lilicorr_slot_embedding      = nullptr;
+    struct ggml_tensor * lilicorr_rank_embedding      = nullptr;
+    struct ggml_tensor * lilicorr_attention_bias      = nullptr;
+    struct ggml_tensor * lilicorr_context_proj        = nullptr;
+    struct ggml_tensor * lilicorr_context_proj_b      = nullptr;
+    struct ggml_tensor * lilicorr_output_norm         = nullptr;
+    struct ggml_tensor * lilicorr_anchor_norm         = nullptr;
+    struct ggml_tensor * lilicorr_factor_input_proj   = nullptr;
+    struct ggml_tensor * lilicorr_factor_input_proj_b = nullptr;
+    struct ggml_tensor * lilicorr_out_head            = nullptr;
+    struct ggml_tensor * lilicorr_out_head_b          = nullptr;
+    struct ggml_tensor * lilicorr_in_head             = nullptr;
+    struct ggml_tensor * lilicorr_in_head_b           = nullptr;
+    struct ggml_tensor * lilicorr_anchor_out_head     = nullptr;
+    struct ggml_tensor * lilicorr_anchor_out_head_b   = nullptr;
+    std::vector<int32_t> target_layer_ids;
+    struct ggml_tensor * per_layer_model_proj     = nullptr;
+    struct ggml_tensor * per_layer_proj_norm      = nullptr;
+
+    // Qwen4 / DSV4 Hyper-Connections head
+    struct ggml_tensor * hc_head_norm = nullptr;
+    struct ggml_tensor * hc_head_down = nullptr;
+    struct ggml_tensor * hc_head_up   = nullptr;
 
     std::vector<llama_layer> layers;
 
@@ -583,6 +742,9 @@ struct llama_model {
 
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
+
+    // which tensors can be prefetched
+    std::unordered_set<const ggml_tensor *> can_prefetch;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
@@ -627,6 +789,11 @@ struct llama_model {
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
 
+    virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;
+    virtual llama_rope_params get_rope_params_indexer(const llama_cparams & cparams, int il) const;
+
+    virtual uint32_t graph_nodes_per_tensor() const { return 1; }
+
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
@@ -664,9 +831,17 @@ struct llama_model_base : public llama_model {
     const int TENSOR_NOT_REQUIRED;
     const int TENSOR_SKIP;
     const int TENSOR_SKIP_IF_VIRTUAL;
+    const int TENSOR_ALLOW_RESHAPE;
+    const int TENSOR_READ_LAZY;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
+
+    struct nextn_flags_t {
+        int trunk;
+        int mtp;
+    };
+    nextn_flags_t nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe = LLM_TENSOR_ATTN_NORM) const;
 
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 

@@ -1,9 +1,9 @@
 # Contributing
 
 `advanced-gguf-quantizer` is a focused llama.cpp-derived GGUF quantization
-toolkit. Contributions should improve quantization, calibration, evaluation,
-GGUF inspection, repair/edit workflows, documentation, or the retained smoke
-test tools.
+toolkit. Contributions should improve quantization, calibration,
+evaluation, GGUF inspection, repair/edit workflows, documentation, or the
+retained smoke test tools.
 
 ## Good Contribution Areas
 

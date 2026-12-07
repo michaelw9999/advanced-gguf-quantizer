@@ -4,14 +4,16 @@
 #include "ggml-cpu.h"
 
 #undef NDEBUG
+#include <algorithm>
 #include <assert.h>
+#include <cstring>
 #include <math.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
 
 static_assert(GGML_TYPE_Q2_0 == 42, "Q2_0 must keep its upstream GGUF type ID");
-static_assert(GGML_TYPE_MXFP8 == 43, "MXFP8 must keep its proposed GGUF type ID");
+static_assert(GGML_TYPE_MXFP8 == 44, "MXFP8 must keep its proposed GGUF type ID");
 static_assert(GGML_TYPE_MXFP6_E2M3 == 50, "MXFP6 must use its reserved public type ID");
 
 #if defined(_MSC_VER)
@@ -90,13 +92,19 @@ static float dot_product(const float * a1, const float * a2, size_t test_size) {
 static float dot_product_error(const ggml_type_traits * qfns, const ggml_type_traits_cpu * qfns_cpu, size_t test_size, const float * test_data1, const float * test_data2) {
     GGML_UNUSED(qfns);
 
-    std::vector<uint8_t> tmp_q1(2*test_size);
-    std::vector<uint8_t> tmp_q2(2*test_size);
+    const size_t q1_bytes = std::max<size_t>(4*test_size, (test_size / qfns->blck_size) * qfns->type_size + 64);
+    const size_t q2_bytes = std::max<size_t>(4*test_size, ggml_row_size(qfns_cpu->vec_dot_type, test_size) + 64);
+    std::vector<uint8_t> tmp_q1(q1_bytes);
+    std::vector<uint8_t> tmp_q2(q2_bytes);
 
     const auto * vdot = ggml_get_type_traits_cpu(qfns_cpu->vec_dot_type);
 
     qfns_cpu->from_float(test_data1, tmp_q1.data(), test_size);
-    vdot->from_float(test_data2, tmp_q2.data(), test_size);
+    if (qfns_cpu->vec_dot_type == GGML_TYPE_F32) {
+        memcpy(tmp_q2.data(), test_data2, test_size * sizeof(float));
+    } else {
+        vdot->from_float(test_data2, tmp_q2.data(), test_size);
+    }
 
     float result = INFINITY;
     qfns_cpu->vec_dot(test_size, &result, 0, tmp_q1.data(), 0, tmp_q2.data(), 0, 1);
@@ -110,17 +118,15 @@ static bool test_mxfp8_contract(size_t test_size, const float * test_data1, cons
     const ggml_type type = GGML_TYPE_MXFP8;
     const auto * qfns = ggml_get_type_traits(type);
     const auto * qfns_cpu = ggml_get_type_traits_cpu(type);
-    const auto * q8_fns_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
     const size_t expected_bytes = test_size * 264 / 256;
 
     if (qfns->blck_size != 256 || qfns->type_size != 264 || qfns->to_float == nullptr ||
-            qfns_cpu->vec_dot == nullptr || qfns_cpu->vec_dot_type != GGML_TYPE_Q8_0) {
-        fprintf(stderr, "MXFP8 type traits do not match the 256-value/264-byte contract\n");
+            qfns_cpu->vec_dot == nullptr || qfns_cpu->vec_dot_type != GGML_TYPE_F32) {
+        fprintf(stderr, "MXFP8 type traits do not match the 256-value/264-byte Proposal A-Smem contract\n");
         return false;
     }
 
     std::vector<uint8_t> quantized(expected_bytes);
-    std::vector<uint8_t> q8(2 * test_size);
     std::vector<float> dequantized(test_size);
 
     const size_t written = ggml_quantize_chunk(type, test_data1, quantized.data(), 0, 1, test_size, nullptr);
@@ -139,9 +145,8 @@ static bool test_mxfp8_contract(size_t test_size, const float * test_data1, cons
     }
     const double nmse = signal > 0.0 ? error / signal : error;
 
-    q8_fns_cpu->from_float(test_data2, q8.data(), test_size);
     float dot = INFINITY;
-    qfns_cpu->vec_dot(test_size, &dot, 0, quantized.data(), 0, q8.data(), 0, 1);
+    qfns_cpu->vec_dot(test_size, &dot, 0, quantized.data(), 0, test_data2, 0, 1);
     const float dot_error = fabsf(dot - dot_product(test_data1, test_data2, test_size)) / test_size;
 
     const bool ok = nmse < 0.01 && dot_error < MAX_DOT_PRODUCT_ERROR;

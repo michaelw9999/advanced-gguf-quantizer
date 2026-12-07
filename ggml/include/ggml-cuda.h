@@ -40,6 +40,37 @@ GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 
+// Describes the physical CUDA storage behind a logical GGML tensor. Training
+// and checkpoint code must not infer this from tensor->type: NVFP4 tensors use
+// a Blackwell tile layout on capable devices while their GGUF representation
+// remains canonical row-major blocks.
+enum ggml_backend_cuda_tensor_layout {
+    GGML_BACKEND_CUDA_TENSOR_LAYOUT_UNKNOWN = 0,
+    GGML_BACKEND_CUDA_TENSOR_LAYOUT_CANONICAL_GGUF = 1,
+    GGML_BACKEND_CUDA_TENSOR_LAYOUT_NVFP4_BLACKWELL = 2,
+    GGML_BACKEND_CUDA_TENSOR_LAYOUT_MXFP6_BLACKWELL = 3,
+};
+
+struct ggml_backend_cuda_tensor_storage {
+    int32_t layout;
+    int32_t device;
+    int32_t shard_index;
+    int32_t shard_count;
+    int64_t row_low;
+    int64_t row_high;
+    int64_t rows_per_plane;
+    int64_t plane_count;
+    void * data;
+};
+
+// Returns the requested physical shard. A normal CUDA tensor has one shard;
+// CUDA split buffers have one entry per non-empty device shard. The returned
+// pointer is owned by the tensor and remains valid only as long as its buffer.
+GGML_BACKEND_API bool ggml_backend_cuda_get_tensor_storage(
+        const struct ggml_tensor * tensor,
+        int32_t                    shard_index,
+        struct ggml_backend_cuda_tensor_storage * storage);
+
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
@@ -171,6 +202,10 @@ GGML_API bool nvfp4_get_runtime_cfg(nvfp4_cuda_runtime_cfg * cfg, const nvfp4_cu
 GGML_API void nvfp4_clear_runtime_cfg(void);
 GGML_API void nvfp4_set_autotune_threads(int32_t n_threads);
 GGML_API void nvfp4_clear_cuda_stream_cache(void);
+// number of visible CUDA devices for the quantizer's encoders (0 without CUDA), and binding the calling
+// thread to one of them
+GGML_API int  nvfp4_cuda_device_count(void);
+GGML_API bool nvfp4_cuda_set_device(int device);
 
 GGML_API bool nvfp4_quantize_cuda(const void * x, bool x_bf16, void * vy, int64_t nrow, int64_t n_per_row, const float * qw, float x_scale, void * stream);
 GGML_API bool nvfp4_quantize_cuda_ab(const void * x, bool x_bf16, void * vy, int64_t nrow, int64_t n_per_row, const float * qw, float x_scale, float a, float b, void * stream);
@@ -212,6 +247,9 @@ GGML_API bool mxfp6_e2m3_quantize_cuda_eval_to_tensor(
         int64_t nrow, int64_t n_per_row, const float * qw,
         float x_scale, float header_weight_scale, float header_input_scale,
         nvfp4_cuda_eval_result * eval, void * stream);
+GGML_API bool mxfp6_e2m3_tensor_scale_search_cuda(
+        const float * sample_x, const float * sample_qw, int64_t sample_nb,
+        const float * candidates, int n_candidates, double * out_sse, void * stream);
 GGML_API bool ggml_cuda_quantize_classic(
         int32_t type,
         const float * x,

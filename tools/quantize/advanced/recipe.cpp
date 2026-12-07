@@ -105,11 +105,13 @@ struct QuantTypeProfile {
     const char * profile;
 };
 
-static constexpr std::array<QuantTypeProfile, 4> QUANT_TYPE_PROFILES = {{
+static constexpr std::array<QuantTypeProfile, 6> QUANT_TYPE_PROFILES = {{
     { "NVFP4", "nvfp4" },
     { "MXFP6", "mxfp6" },
     { "MXFP8", "mxfp8" },
     { "NVFP4_MXFP6", "nvfp4_mxfp6" },
+    { "NVFP4_MXFP8", "nvfp4_mxfp8" },
+    { "MXFP8_NVFP4", "mxfp8_nvfp4" },
 }};
 
 static std::vector<std::string> parse_string_list(std::string value) {
@@ -254,8 +256,8 @@ static void set_value(LoadedRecipe & loaded, const std::string & path, const std
     if (path == "mxfp6.selector_scale_candidates") { r.mxfp6.selector_scale_candidates = value; return; }
 
     if (path == "mixed.policy") { r.nv4mx6.policy = canonical_mixed_policy(value); return; }
-    if (path == "mixed.mx6_penalty") { r.nv4mx6.mx6_penalty = value; return; }
-    if (path == "mixed.bf16_mx6_threshold") { r.nv4mx6.bf16_mx6_threshold = value; return; }
+    if (path == "mixed.mx6_penalty" || path == "mixed.mx8_penalty") { r.nv4mx6.mx6_penalty = value; return; }
+    if (path == "mixed.bf16_mx6_threshold" || path == "mixed.bf16_mx8_threshold") { r.nv4mx6.bf16_mx6_threshold = value; return; }
     if (path == "mixed.sample_blocks") { r.nv4mx6.sample_blocks = value; return; }
     if (path == "mixed.sample_cap") { r.nv4mx6.sample_cap = value; return; }
     if (path == "mixed.imatrix_weight_blend") { r.nv4mx6.imatrix_weight_blend = value; return; }
@@ -403,6 +405,23 @@ static std::string canonical_mixed_policy(std::string value) {
     }
     if (lower == "bf16_mx6_sse" || lower == "bf16_to_mxfp6_sse") {
         return "bf16_mx6_sse";
+    }
+    if (lower == "nv4_promote_mx8" ||
+            lower == "promote_mxfp8" ||
+            lower == "nvfp4_mxfp8") {
+        return "nv4_promote_mx8";
+    }
+    if (lower == "mx8_demote_nv4" ||
+            lower == "mxfp8_primary" ||
+            lower == "mxfp8_nvfp4" ||
+            lower == "demote_mx8_nv4") {
+        return "mx8_demote_nv4";
+    }
+    if (lower == "bf16_mx8" || lower == "bf16_to_mxfp8") {
+        return "bf16_mx8";
+    }
+    if (lower == "bf16_mx8_sse" || lower == "bf16_to_mxfp8_sse") {
+        return "bf16_mx8_sse";
     }
     return value;
 }
@@ -555,6 +574,13 @@ static void apply_native_policy_set(Recipe & r) {
             append_unique(r.stock_ftype.output_tensor_candidates, type);
         }
     }
+    const bool uses_mxfp8 = quant_type_uses_mxfp8(r.base.ftype) || quant_type_uses_mxfp8(r.target.precision_mode);
+    if (uses_mxfp8) {
+        for (const char * type : { "MXFP8", "BF16", "Q8_0", "Q6_K" }) {
+            append_unique(r.stock_ftype.token_embedding_candidates, type);
+            append_unique(r.stock_ftype.output_tensor_candidates, type);
+        }
+    }
 }
 
 static void dump_string(std::ostringstream & out, const char * key, const std::string & value) {
@@ -608,6 +634,12 @@ std::string canonical_quant_type(std::string value) {
     if (lower == "nvfp4_mxfp6") {
         return "NVFP4_MXFP6";
     }
+    if (lower == "nvfp4_mxfp8") {
+        return "NVFP4_MXFP8";
+    }
+    if (lower == "mxfp8_nvfp4") {
+        return "MXFP8_NVFP4";
+    }
     if (lower == "nvfp4") {
         return "NVFP4";
     }
@@ -643,7 +675,10 @@ std::string sanitize_tensor_type_token(std::string value) {
 
 bool quant_type_uses_nvfp4(const std::string & value) {
     const std::string quant_type = canonical_quant_type(value);
-    return quant_type == "NVFP4" || quant_type == "NVFP4_MXFP6";
+    return quant_type == "NVFP4" ||
+           quant_type == "NVFP4_MXFP6" ||
+           quant_type == "NVFP4_MXFP8" ||
+           quant_type == "MXFP8_NVFP4";
 }
 
 bool quant_type_uses_mxfp6(const std::string & value) {
@@ -652,7 +687,10 @@ bool quant_type_uses_mxfp6(const std::string & value) {
 }
 
 bool quant_type_uses_mxfp8(const std::string & value) {
-    return canonical_quant_type(value) == "MXFP8";
+    const std::string quant_type = canonical_quant_type(value);
+    return quant_type == "MXFP8" ||
+           quant_type == "NVFP4_MXFP8" ||
+           quant_type == "MXFP8_NVFP4";
 }
 
 std::vector<std::string> quant_type_choices() {
@@ -775,11 +813,12 @@ std::vector<std::string> validate_recipe(const Recipe & recipe, bool require_io)
     }
     const std::string rsf_mode = lower_copy(trim(recipe.nvfp4.rsf.mode));
     if (!rsf_mode.empty() &&
+            rsf_mode != "off" &&
             rsf_mode != "tensor" &&
             rsf_mode != "slice" &&
             rsf_mode != "expert" &&
             rsf_mode != "group") {
-        errors.push_back("nvfp4.rsf.mode must be one of: tensor, slice, expert, group");
+        errors.push_back("nvfp4.rsf.mode must be one of: off, tensor, slice, expert, group");
     }
     const std::string rsf_depth = lower_copy(trim(recipe.nvfp4.rsf.depth));
     if (!rsf_depth.empty() &&
@@ -899,6 +938,9 @@ std::string dump_recipe_toml(const Recipe & r) {
     const bool uses_mxfp6 =
         quant_type_uses_mxfp6(r.base.ftype) ||
         quant_type_uses_mxfp6(r.target.precision_mode);
+    const bool uses_mxfp8 =
+        quant_type_uses_mxfp8(r.base.ftype) ||
+        quant_type_uses_mxfp8(r.target.precision_mode);
     const bool has_nvfp4_base =
         !r.nvfp4.preset.empty() ||
         !r.nvfp4.cfg.empty() ||
@@ -975,7 +1017,7 @@ std::string dump_recipe_toml(const Recipe & r) {
         dump_string(out, "selector_scale_candidates", r.mxfp6.selector_scale_candidates);
     }
 
-    if ((uses_nvfp4 && uses_mxfp6) || has_mixed_controls) {
+    if ((uses_nvfp4 && (uses_mxfp6 || uses_mxfp8)) || has_mixed_controls) {
         out << "\n[mixed]\n";
         dump_string(out, "policy", r.nv4mx6.policy);
         dump_string(out, "mx6_penalty", r.nv4mx6.mx6_penalty);
@@ -1099,6 +1141,7 @@ void apply_quantizer_mode(Recipe & r) {
 
     const bool uses_nvfp4 = quant_type_uses_nvfp4(r.base.ftype) || quant_type_uses_nvfp4(r.target.precision_mode);
     const bool uses_mxfp6 = quant_type_uses_mxfp6(r.base.ftype) || quant_type_uses_mxfp6(r.target.precision_mode);
+    const bool uses_mxfp8 = quant_type_uses_mxfp8(r.base.ftype) || quant_type_uses_mxfp8(r.target.precision_mode);
 
     if (!uses_nvfp4 && !uses_mxfp6) {
         return;
@@ -1149,6 +1192,12 @@ void apply_quantizer_mode(Recipe & r) {
                 assign_if_empty(r.nv4mx6.mx6_penalty, "3.5");
             }
             assign_if_empty(r.mxfp6.selector_scale_top, "16");
+        } else if (uses_mxfp8 && uses_nvfp4) {
+            const bool mx8_primary =
+                canonical_quant_type(r.base.ftype) == "MXFP8_NVFP4" ||
+                canonical_quant_type(r.target.precision_mode) == "MXFP8_NVFP4";
+            assign_if_empty(r.nv4mx6.policy, mx8_primary ? "mx8_demote_nv4" : "nv4_promote_mx8");
+            assign_if_empty(r.nv4mx6.mx6_penalty, mx8_primary ? "7.6" : "9.5");
         }
         r.rescue.enabled = false;
         assign_if_empty(r.rescue.top, "0");
@@ -1198,6 +1247,14 @@ void apply_quantizer_mode(Recipe & r) {
         }
         assign_if_empty(r.mxfp6.selector_scale_top, normal_mode ? "32" : "48");
         assign_if_empty(r.mxfp6.selector_scale_candidates, "0.771105,0.840896,0.917004,0.957603,1,1.04427,1.09051,1.18921,1.29684");
+    } else if (uses_mxfp8 && uses_nvfp4) {
+        const bool mx8_primary =
+            canonical_quant_type(r.base.ftype) == "MXFP8_NVFP4" ||
+            canonical_quant_type(r.target.precision_mode) == "MXFP8_NVFP4";
+        assign_if_empty(r.nv4mx6.policy, mx8_primary ? "mx8_demote_nv4" : "nv4_promote_mx8");
+        assign_if_empty(r.nv4mx6.mx6_penalty, mx8_primary ? "7.6" : "9.5");
+        r.mxfp6.selector_scale_top.clear();
+        r.mxfp6.selector_scale_candidates.clear();
     } else {
         r.nv4mx6.policy.clear();
         r.nv4mx6.mx6_penalty.clear();
@@ -1233,7 +1290,7 @@ Recipe default_recipe(const std::string & profile) {
         r.target.precision_mode = "MXFP8";
         r.target.target_bpw = 8.25;
         r.base.ftype = "MXFP8";
-        r.base.output_tensor_type = "MXFP8";
+        r.base.output_tensor_type.clear();
         r.base.token_embedding_type = "MXFP8";
         r.base.mtp_tensor_type = "MXFP8";
         r.quantizer.enabled = false;
@@ -1252,11 +1309,11 @@ Recipe default_recipe(const std::string & profile) {
         r.rescue.type.clear();
         r.stock_ftype.mostly_type = "MOSTLY_MXFP8";
         r.stock_ftype.token_embedding_candidates = { "MXFP8" };
-        r.stock_ftype.output_tensor_candidates = { "MXFP8" };
+        r.stock_ftype.output_tensor_candidates = { "BF16", "MXFP8" };
         r.stock_ftype.sweep_tensor_policy = false;
         r.stock_ftype.sweep_sensitive_tensors = false;
         r.stock_ftype.technique_candidates = { "ptq" };
-        r.stock_ftype.rationale = "OCP MXFP8 E4M3 recipe with one E8M0 scale per 32-value sub-block.";
+        r.stock_ftype.rationale = "OCP MXFP8 E4M3 recipe with capability-driven sparse-MoE BF16 backbone and NVFP4 oversized-lookup fallback (pass --pure for uniform MXFP8/F8_E4M3).";
     } else if (profile == "mxfp6") {
         r.target.precision_mode = "MXFP6";
         r.base.ftype = "MXFP6";
@@ -1320,6 +1377,77 @@ Recipe default_recipe(const std::string & profile) {
         r.stock_ftype.token_embedding_candidates = { "MXFP6_E2M3" };
         r.stock_ftype.output_tensor_candidates = { "MXFP6_E2M3" };
         r.stock_ftype.rationale = "Local mixed quality recipe starts MXFP6_E2M3-first and demotes measured safe tensors to NVFP4 for speed/size.";
+    } else if (profile == "nvfp4_mxfp8") {
+        r.target.precision_mode = "NVFP4_MXFP8";
+        r.base.ftype = "NVFP4_MXFP8";
+        r.base.output_tensor_type = "MXFP8";
+        r.base.token_embedding_type = "MXFP8";
+        r.base.mtp_tensor_type = "NVFP4";
+        r.nvfp4.preset = "baseline";
+        r.nvfp4.correction_denom = "2688";
+        r.nvfp4.input_scale_policy = "imatrix-rms";
+        clear_mxfp6_controls(r);
+        apply_deep_quality_defaults(r);
+        r.nv4mx6.policy = "nv4_promote_mx8";
+        r.nv4mx6.mx6_penalty = "9.5";
+        r.rescue.enabled = true;
+        r.rescue.type = "MXFP8";
+        r.rescue.top = "-1";
+        r.rescue.budget_mb = "3000";
+        r.rescue.class_limit = "0";
+        r.rescue.encoder_top = "16";
+        apply_quantizer_mode(r);
+        r.stock_ftype.mostly_type = "MOSTLY_NVFP4";
+        r.stock_ftype.token_embedding_candidates = { "MXFP8" };
+        r.stock_ftype.output_tensor_candidates = { "MXFP8" };
+        r.stock_ftype.rationale = "Mixed NVFP4/MXFP8 recipe starts NVFP4-first with MXFP8 embeddings/output and promotes measured high-risk tensors to Blackwell-native MXFP8.";
+    } else if (profile == "mxfp8_nvfp4" || profile == "mxfp8-primary") {
+        r.target.precision_mode = "MXFP8_NVFP4";
+        r.base.ftype = "MXFP8_NVFP4";
+        r.base.output_tensor_type = "MXFP8";
+        r.base.token_embedding_type = "MXFP8";
+        r.base.mtp_tensor_type = "MXFP8";
+        r.nvfp4.preset = "baseline";
+        r.nvfp4.correction_denom = "2688";
+        r.nvfp4.input_scale_policy = "imatrix-rms";
+        clear_mxfp6_controls(r);
+        apply_deep_quality_defaults(r);
+        r.nv4mx6.policy = "mx8_demote_nv4";
+        r.nv4mx6.mx6_penalty = "7.6";
+        r.rescue.enabled = true;
+        r.rescue.type = "MXFP8";
+        r.rescue.top = "0";
+        r.rescue.report_top = "12";
+        r.rescue.budget_mb = "0";
+        r.rescue.class_limit = "0";
+        apply_quantizer_mode(r);
+        r.stock_ftype.mostly_type = "MOSTLY_MXFP8";
+        r.stock_ftype.token_embedding_candidates = { "MXFP8" };
+        r.stock_ftype.output_tensor_candidates = { "MXFP8" };
+        r.stock_ftype.rationale = "Mixed MXFP8/NVFP4 recipe starts MXFP8-first for near-lossless quality and demotes measured low-error tensors to NVFP4 for speed/size.";
+    } else if (profile == "nvfp4_pure" || profile == "nvfp4-pure") {
+        r.target.precision_mode = "NVFP4";
+        r.base.ftype = "NVFP4";
+        r.base.output_tensor_type = "NVFP4";
+        r.base.token_embedding_type = "NVFP4";
+        r.base.mtp_tensor_type = "NVFP4";
+        r.nvfp4.preset = "baseline";
+        r.nvfp4.correction_denom = "2688";
+        r.nvfp4.input_scale_policy = "imatrix-rms";
+        clear_mixed_controls(r);
+        clear_mxfp6_controls(r);
+        apply_deep_quality_defaults(r);
+        r.rescue.enabled = true;
+        r.rescue.type = "none";
+        r.rescue.top = "0";
+        r.rescue.budget_mb = "0";
+        r.rescue.class_limit = "0";
+        r.rescue.encoder_top = "16";
+        apply_quantizer_mode(r);
+        r.stock_ftype.mostly_type = "MOSTLY_NVFP4";
+        r.stock_ftype.token_embedding_candidates = { "NVFP4" };
+        r.stock_ftype.output_tensor_candidates = { "NVFP4" };
+        r.stock_ftype.rationale = "Pure Blackwell NVFP4 recipe with RSF, adaptive 4/6, imatrix-rms, and zero legacy K-quant or MXFP8 fallbacks.";
     } else if (profile == "nvfp4") {
         r.target.precision_mode = "NVFP4";
         r.base.ftype = "NVFP4";
@@ -1406,11 +1534,16 @@ std::vector<std::string> build_quantize_args(const Recipe & r, bool force_dry_ru
         !r.target.precision_mode.empty() ? r.target.precision_mode : r.base.ftype);
     const std::string mixed_policy = canonical_mixed_policy(r.nv4mx6.policy);
     const bool mixed_mx6_primary = quant_type == "NVFP4_MXFP6" && mixed_policy == "mx6_demote_nv4";
+    const bool mixed_mx8_primary =
+        quant_type == "MXFP8_NVFP4" ||
+        (quant_type == "NVFP4_MXFP8" && mixed_policy == "mx8_demote_nv4");
     const std::string ftype = r.base.copy_only ? "COPY" :
         (quant_type == "NVFP4_MXFP6" ? (mixed_mx6_primary ? "MXFP6" : "NVFP4_MXFP6") :
-            (quant_type == "NVFP4" || quant_type == "MXFP6" || quant_type == "MXFP8" ? quant_type : r.base.ftype));
-    const bool uses_nvfp4 = quant_type == "NVFP4" || quant_type == "NVFP4_MXFP6" || ftype == "NVFP4";
-    const bool uses_mxfp6 = quant_type == "MXFP6" || quant_type == "NVFP4_MXFP6" || ftype == "MXFP6";
+        (quant_type == "NVFP4_MXFP8" || quant_type == "MXFP8_NVFP4" ? (mixed_mx8_primary ? "MXFP8_NVFP4" : "NVFP4_MXFP8") :
+            (quant_type == "NVFP4" || quant_type == "MXFP6" || quant_type == "MXFP8" ? quant_type : r.base.ftype)));
+    const bool uses_nvfp4 = quant_type_uses_nvfp4(quant_type) || quant_type_uses_nvfp4(ftype);
+    const bool uses_mxfp6 = quant_type_uses_mxfp6(quant_type) || quant_type_uses_mxfp6(ftype);
+    const bool uses_mxfp8 = quant_type_uses_mxfp8(quant_type) || quant_type_uses_mxfp8(ftype);
     const bool use_mode_defaults = r.quantizer.enabled && !r.quantizer.allow_diagnostic;
     auto push_pair = [&args](const char * flag, const std::string & value) {
         if (!value.empty()) {
@@ -1486,10 +1619,10 @@ std::vector<std::string> build_quantize_args(const Recipe & r, bool force_dry_ru
         push_pair("--mxfp6_e2m3-selector-scale-top", r.mxfp6.selector_scale_top);
         push_pair("--mxfp6_e2m3-selector-scale-candidates", r.mxfp6.selector_scale_candidates);
     }
-    if (uses_nvfp4 && uses_mxfp6) {
+    if (uses_nvfp4 && (uses_mxfp6 || uses_mxfp8)) {
         push_pair("--mixed-format-policy", mixed_policy);
-        push_pair("--mixed-mx6-penalty", r.nv4mx6.mx6_penalty);
-        push_pair("--mixed-bf16-mx6-threshold", r.nv4mx6.bf16_mx6_threshold);
+        push_pair(uses_mxfp8 && !uses_mxfp6 ? "--mixed-mx8-penalty" : "--mixed-mx6-penalty", r.nv4mx6.mx6_penalty);
+        push_pair(uses_mxfp8 && !uses_mxfp6 ? "--mixed-bf16-mx8-threshold" : "--mixed-bf16-mx6-threshold", r.nv4mx6.bf16_mx6_threshold);
         push_pair("--mixed-sample-blocks", r.nv4mx6.sample_blocks);
         push_pair("--mixed-sample-cap", r.nv4mx6.sample_cap);
         push_pair("--mixed-imatrix-weight-blend", r.nv4mx6.imatrix_weight_blend);

@@ -96,9 +96,12 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "MXFP4_MOE",LLAMA_FTYPE_MOSTLY_MXFP4_MOE," MXFP4 MoE",  },
     { "NVFP4",    LLAMA_FTYPE_MOSTLY_NVFP4,    " NVFP4 (64-value 16x4 block layout)",  },
     { "NVFP4_MXFP6", LLAMA_FTYPE_MOSTLY_NVFP4, " NVFP4 with measured MXFP6 tensor promotion", },
+    { "NVFP4_MXFP8", LLAMA_FTYPE_MOSTLY_NVFP4, " NVFP4 with BF16->MXFP8 / measured MXFP8 promotion", },
+    { "MXFP8_NVFP4", LLAMA_FTYPE_MOSTLY_MXFP8, " MXFP8 with selective low-error NVFP4 demotion", },
     { "MXFP6",    LLAMA_FTYPE_MOSTLY_MXFP6_E2M3, " MXFP6 E2M3",  },
     { "MXFP6_E2M3", LLAMA_FTYPE_MOSTLY_MXFP6_E2M3, "alias for MXFP6",  },
     { "MXFP8",    LLAMA_FTYPE_MOSTLY_MXFP8,    " 8.25 bpw OCP MX E4M3 quantization", },
+    { "F8_E4M3",  LLAMA_FTYPE_MOSTLY_F8_E4M3,  " 8.00 bpw OCP FP8 E4M3 quantization", },
     { "Q5_0",     LLAMA_FTYPE_MOSTLY_Q5_0,     " 5.21G, +0.1316 ppl @ Llama-3-8B",  },
     { "Q5_1",     LLAMA_FTYPE_MOSTLY_Q5_1,     " 5.65G, +0.1062 ppl @ Llama-3-8B",  },
     { "IQ2_XXS",  LLAMA_FTYPE_MOSTLY_IQ2_XXS,  " 2.06 bpw quantization",            },
@@ -178,6 +181,14 @@ bool ftype_is_mixed_nvfp4_mxfp6(const std::string & ftype_str) {
     return ftype_str == "NVFP4_MXFP6";
 }
 
+bool ftype_is_mixed_nvfp4_mxfp8(const std::string & ftype_str) {
+    return ftype_str == "NVFP4_MXFP8";
+}
+
+bool ftype_is_mixed_mxfp8_nvfp4(const std::string & ftype_str) {
+    return ftype_str == "MXFP8_NVFP4";
+}
+
 [[noreturn]] void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--mtp-tensor-type] [--tensor-type] [--tensor-type-file]\n");
@@ -237,7 +248,7 @@ bool ftype_is_mixed_nvfp4_mxfp6(const std::string & ftype_str) {
     printf("                                      set CUDA NVFP4 encoder sample cap and worker count.\n");
     printf("  --mode fast|normal|deep\n");
     printf("                                      choose quantizer work mode; required for saved-logit selector runs.\n");
-    printf("  --selector-rsf-mode tensor|slice|expert|group / --selector-rsf-depth normal|deep|deeper|exhaustive\n");
+    printf("  --selector-rsf-mode off|tensor|slice|expert|group / --selector-rsf-depth normal|deep|deeper|exhaustive\n");
     printf("                                      set refined scale fit (RSF) granularity/search depth.\n");
     printf("  --selector-rsf-report file.txt\n");
     printf("                                      write the RSF policy summary, tensor rows, and scale-multiplier histograms.\n");
@@ -259,12 +270,13 @@ bool ftype_is_mixed_nvfp4_mxfp6(const std::string & ftype_str) {
     printf("  --mxfp6_e2m3-selector-scale-candidates c1,c2,...\n");
     printf("                                      MXFP6_E2M3 tensor-scale multipliers tested by the selector.\n");
     printf("  --mixed-format-policy name\n");
-    printf("                                      mixed NVFP4/MXFP6 allocation policy: nvfp4-quality-boost,\n");
-    printf("                                      mxfp6-primary, auto, or off.\n");
-    printf("  --mixed-mx6-penalty value\n");
+    printf("                                      mixed NVFP4/MXFP6/MXFP8 policy: nv4_promote_mx6, mx6_demote_nv4,\n");
+    printf("                                      bf16_mx6, bf16_mx6_sse, nv4_promote_mx8, mx8_demote_nv4,\n");
+    printf("                                      bf16_mx8, bf16_mx8_sse, auto, or off.\n");
+    printf("  --mixed-mx6-penalty value / --mixed-mx8-penalty value\n");
     printf("                                      quality/size pressure for mixed allocation; higher values prefer NVFP4.\n");
-    printf("  --mixed-bf16-mx6-threshold value\n");
-    printf("                                      BF16-to-MXFP6 SSE threshold for repair/edit workflows.\n");
+    printf("  --mixed-bf16-mx6-threshold value / --mixed-bf16-mx8-threshold value\n");
+    printf("                                      BF16-to-MXFP6/MXFP8 SSE ratio threshold for repair/edit workflows.\n");
     printf("  --mixed-sample-blocks N / --mixed-sample-cap N\n");
     printf("                                      set mixed NVFP4/MXFP6 proxy sample breadth for expert runs.\n");
     printf("  --mixed-imatrix-weight-blend value / --mixed-imatrix-weight-power value\n");
@@ -285,6 +297,14 @@ bool ftype_is_mixed_nvfp4_mxfp6(const std::string & ftype_str) {
     printf("                                      if file appears during selector tuning, use the best available policy.\n");
     printf("  --selector-skip-remaining\n");
     printf("                                      skip optional selector tuning now and use the best available policy.\n");
+    printf("  --selector-stageb-screen-div N\n");
+    printf("                                      score each measured candidate on 1/N of the chunk budget first and drop\n");
+    printf("                                      the ones already well behind; 0 or 1 scores every candidate on everything.\n");
+    printf("  --selector-stageb-screen-margin F\n");
+    printf("                                      relative margin a candidate must exceed the leader by before screening\n");
+    printf("                                      drops it; larger is more conservative.\n");
+    printf("  --selector-device-sample-budget-mib N\n");
+    printf("                                      cap resident device weight samples; default follows free VRAM.\n");
     printf("  --selector-stagea-sample-blocks N\n");
     printf("                                      weight blocks sampled per tensor during coarse selector policy ranking.\n");
     printf("  --selector-stagea-max-policies N\n");

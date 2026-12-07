@@ -318,10 +318,13 @@ namespace GGUFMeta {
             case GGUF_TYPE_UINT32:
             case GGUF_TYPE_INT32:   GGML_ASSERT((std::is_same<T,     int32_t>::value) ||
                                                 (std::is_same<T,    uint32_t>::value)); break;
+            case GGUF_TYPE_UINT64:
+            case GGUF_TYPE_INT64:   GGML_ASSERT((std::is_same<T,     int64_t>::value) ||
+                                                (std::is_same<T,    uint64_t>::value)); break;
             case GGUF_TYPE_FLOAT32: GGML_ASSERT((std::is_same<T,       float>::value)); break;
             case GGUF_TYPE_STRING:  GGML_ASSERT((std::is_same<T, std::string>::value)); break;
             default:
-                throw std::runtime_error(format("%s is not a string/float32/uint32/int32 array", key.c_str()));
+                throw std::runtime_error(format("%s is not a string/float32/uint32/int32/uint64/int64 array", key.c_str()));
         }
 
         if constexpr (std::is_same<T, std::string>::value) {
@@ -360,10 +363,13 @@ namespace GGUFMeta {
             case GGUF_TYPE_UINT32:
             case GGUF_TYPE_INT32:   GGML_ASSERT((std::is_same<T,     int32_t>::value) ||
                                                 (std::is_same<T,    uint32_t>::value)); break;
+            case GGUF_TYPE_UINT64:
+            case GGUF_TYPE_INT64:   GGML_ASSERT((std::is_same<T,     int64_t>::value) ||
+                                                (std::is_same<T,    uint64_t>::value)); break;
             case GGUF_TYPE_FLOAT32: GGML_ASSERT((std::is_same<T,       float>::value)); break;
             case GGUF_TYPE_STRING:  GGML_ASSERT((std::is_same<T, std::string>::value)); break;
             default:
-                throw std::runtime_error(format("%s is not a string/float32/uint32/int32 array", key.c_str()));
+                throw std::runtime_error(format("%s is not a string/float32/uint32/int32/uint64/int64 array", key.c_str()));
         }
 
         if (arr_info.length > N_MAX) {
@@ -397,6 +403,12 @@ namespace GGUFMeta {
     }
 
     template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv kid, std::vector<std::string> & result, bool required);
+    template bool llama_model_loader::get_arr<std::vector<int32_t>>(enum llm_kv kid, std::vector<int32_t> & result, bool required);
+    template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
+    template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<uint32_t, LLAMA_MAX_LAYERS>>(enum llm_kv kid, std::array<uint32_t, LLAMA_MAX_LAYERS> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_NGRAM>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> & result, bool required);
+    template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_HEADS>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_HEADS> & result, bool required);
 
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
@@ -867,7 +879,7 @@ struct ggml_tensor * llama_model_loader::require_tensor_meta(const std::string &
     return tensor;
 }
 
-const struct ggml_tensor * llama_model_loader::check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required) const {
+const struct ggml_tensor * llama_model_loader::check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required, bool allow_reshape) const {
     const struct ggml_tensor * cur = get_tensor_meta(name.c_str());
 
     if (cur == NULL) {
@@ -879,10 +891,21 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(const std::stri
 
     {
         bool is_ok = true;
-        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
-            if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
+        if (allow_reshape) {
+            const int64_t ncur = ggml_nelements(cur);
+            int64_t nexp = 1;
+            for (size_t i = 0; i < ne.size(); ++i) {
+                nexp *= ne[i];
+            }
+            if (ncur != nexp) {
                 is_ok = false;
-                break;
+            }
+        } else {
+            for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+                if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
+                    is_ok = false;
+                    break;
+                }
             }
         }
         if (!is_ok) {
@@ -1114,6 +1137,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             size_data -= nbytes;
             n_created++;
 
+            if (tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0) {
+                for (const char * aux_suffix : { "scale", "input_scale" }) {
+                    const LLM_TN_IMPL tn_aux(tn.arch, tn.tensor, aux_suffix, tn.bid, tn.xid);
+                    if (const auto * aux_meta = get_tensor_meta(tn_aux.str().c_str())) {
+                        size_data -= ggml_nbytes(aux_meta);
+                        n_created++;
+                    }
+                }
+            }
+
             return nullptr;
         }
 
@@ -1272,7 +1305,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED));
+    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
 
     if (cur == NULL) {
         return NULL;
@@ -1280,7 +1313,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     const bool duplicated = flags & TENSOR_DUPLICATED;
 
-    struct ggml_tensor * tensor = ggml_dup_tensor(ctx, cur);
+    ggml_tensor t_meta_copy = *cur;
+    if (flags & TENSOR_ALLOW_RESHAPE) {
+        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+            t_meta_copy.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            if (dim == 0) {
+                t_meta_copy.nb[dim] = ggml_type_size(t_meta_copy.type);
+            } else if (dim == 1) {
+                t_meta_copy.nb[dim] = ggml_row_size(t_meta_copy.type, t_meta_copy.ne[dim-1]);
+            } else {
+                t_meta_copy.nb[dim] = t_meta_copy.ne[dim-1]*t_meta_copy.nb[dim-1];
+            }
+        }
+    }
+
+    struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta_copy);
     ggml_set_name(tensor, ggml_get_name(cur));
 
     if (duplicated) {
@@ -1410,6 +1457,12 @@ void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
     if (check_tensors && !ggml_validate_row_data(cur->type, cur->data, ggml_nbytes(cur))) {
         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
     }
+}
+
+void llama_model_loader::map_data_for(struct ggml_tensor * cur) const {
+    GGML_ASSERT(use_mmap);
+    const auto & w = require_weight(ggml_get_name(cur));
+    cur->data = (uint8_t *) mappings.at(w.idx)->addr() + w.offs;
 }
 
 bool llama_model_loader::load_all_data(

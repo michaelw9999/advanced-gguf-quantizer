@@ -416,28 +416,41 @@ void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RE
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int64_t nb = k / qk;
 
-    for (int i = 0; i < nb; i++) {
+    for (int64_t i = 0; i < nb; i++) {
         for (int s = 0; s < n_sub; s++) {
             const float * xb = x + i*qk + s*qk_sub;
             float amax = 0.0f;
 
             for (int j = 0; j < qk_sub; j++) {
-                amax = MAX(amax, fabsf(xb[j]));
+                const float ax = fabsf(xb[j]);
+                if (ax > amax) {
+                    amax = ax;
+                }
             }
 
-            const float scale = amax / 448.0f;
-            int exponent;
-            const float mantissa = frexpf(scale, &exponent);
-            const int e = amax > 0.0f ? MAX(0, MIN(254, exponent + 126 + (mantissa > 0.5f))) : 127;
-            const float id = 1.0f / GGML_E8M0_TO_FP32(e);
-            y[i].e[s] = e;
+            int e = 127;
+            if (amax > 0.0f) {
+                int exp = 136;
+                const float m = frexpf(amax, &exp);
+                e = MAX(0, MIN(254, exp + 118 + (m > 0.875f)));
+            }
+
+            // 2^(127 - e) is always a normal float for finite amax (e <= 247)
+            const float inv_scale = GGML_E8M0_TO_FP32((uint8_t) (254 - e));
+            y[i].e[s] = (uint8_t) e;
 
             for (int j = 0; j < qk_sub; j++) {
-                y[i].qs[s][j] = best_index_mxfp8(xb[j] * id);
+                y[i].qs[s][j] = ggml_fp32_to_f8_e4m3(xb[j] * inv_scale);
             }
         }
+    }
+}
+
+void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, ggml_fp8_e4m3_t * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i].bits = ggml_fp32_to_f8_e4m3(x[i]);
     }
 }
 
@@ -764,19 +777,23 @@ void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_REST
 
     assert(k % qk == 0);
 
-    const int nb = k / qk;
+    const int64_t nb = k / qk;
 
-    for (int i = 0; i < nb; i++) {
+    for (int64_t i = 0; i < nb; i++) {
         for (int s = 0; s < n_sub; s++) {
-            const float d = GGML_E8M0_TO_FP32(x[i].e[s]) * (1.0f / 512.0f);
+            const float d = GGML_E8M0_TO_FP32(x[i].e[s]);
             float * yb = y + i*qk + s*qk_sub;
 
             for (int j = 0; j < qk_sub; j++) {
-                const uint8_t q = x[i].qs[s][j];
-                const float v = d * kvalues_mxfp8[q & 0x7F];
-                yb[j] = q & 0x80 ? -v : v;
+                yb[j] = d * ggml_f8_e4m3_to_fp32(x[i].qs[s][j]);
             }
         }
+    }
+}
+
+void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = ggml_f8_e4m3_to_fp32(x[i].bits);
     }
 }
 
@@ -4059,6 +4076,12 @@ size_t quantize_nvfp4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * ggml_row_size(GGML_TYPE_NVFP4, n_per_row);
 }
 
+size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_f8_e4m3_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_F8_E4M3, n_per_row);
+}
+
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
 
 void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RESTRICT y, int64_t k) {
@@ -7327,7 +7350,32 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_MXFP8:
             {
-                VALIDATE_ROW_DATA_EVEC_E8M0_IMPL(block_mxfp8, data, nb, QK_MXFP8 / QK_MXFP8_SUB);
+                const block_mxfp8 * q = (const block_mxfp8 *) data;
+                const size_t n_sub = QK_MXFP8 / QK_MXFP8_SUB;
+                for (size_t i = 0; i < nb; ++i) {
+                    for (size_t s = 0; s < n_sub; ++s) {
+                        if (!validate_e_e8m0(q[i].e[s], i)) {
+                            return false;
+                        }
+                        for (size_t j = 0; j < QK_MXFP8_SUB; ++j) {
+                            if ((q[i].qs[s][j] & 0x7F) == 0x7F) {
+                                fprintf(stderr, "%s: found NaN in MXFP8 block %zu sub-block %zu element %zu\n", __func__, i, s, j);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } break;
+        case GGML_TYPE_F8_E4M3:
+            {
+                const uint8_t * q = (const uint8_t *) data;
+                for (size_t i = 0; i < nbytes; ++i) {
+                    if ((q[i] & 0x7F) == 0x7F) {
+                        fprintf(stderr, "%s: found NaN in F8_E4M3 element %zu\n", __func__, i);
+                        return false;
+                    }
+                }
+                GGML_UNUSED(nb);
             } break;
         case GGML_TYPE_MXFP6_E2M3:
             {

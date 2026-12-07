@@ -67,6 +67,8 @@ struct llama_model_loader {
     static const int TENSOR_DUPLICATED      = 1 << 1;
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
+    static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
+    static const int TENSOR_READ_LAZY       = 1 << 5;
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -79,6 +81,7 @@ struct llama_model_loader {
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;
+    bool load_mtp = false;
 
     llama_files files;
     llama_ftype ftype;
@@ -176,7 +179,7 @@ struct llama_model_loader {
 
     struct ggml_tensor * require_tensor_meta(const std::string & name) const;
 
-    const struct ggml_tensor * check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required) const;
+    const struct ggml_tensor * check_tensor_dims(const std::string & name, const std::vector<int64_t> & ne, bool required, bool allow_reshape = false) const;
 
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
@@ -192,6 +195,10 @@ struct llama_model_loader {
 
     // for backwards compatibility, does not support ggml-backend
     LLAMA_API void load_data_for(struct ggml_tensor * cur) const;
+
+    // mmap only: point cur->data at its mapped bytes without reading or validating them (a caller that
+    // streams a large tensor validates each chunk as it reads it)
+    LLAMA_API void map_data_for(struct ggml_tensor * cur) const;
 
     // Returns false if cancelled by progress_callback
     bool load_all_data(

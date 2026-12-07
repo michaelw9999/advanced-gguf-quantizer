@@ -12,7 +12,9 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <map>
 #include <unordered_map>
+#include <utility>
 #endif
 #include <cstdlib>
 #include <exception>
@@ -99,6 +101,9 @@ using ggml_cuda_mxfp6_e2m3_quantize_eval_to_tensor_t = bool (*)(
     int64_t nrow, int64_t n_per_row, const float * qw,
     float header_weight_scale, float header_input_scale,
     nvfp4_cuda_eval_result * eval, cudaStream_t stream);
+using ggml_cuda_mxfp6_e2m3_tensor_scale_search_t = bool (*)(
+    const float * sample_x, const float * sample_qw, int64_t sample_nb,
+    const float * candidates, int n_candidates, double * out_sse, cudaStream_t stream);
 using ggml_cuda_quantize_classic_impl_t = bool (*)(
     int32_t type,
     const float * x,
@@ -136,7 +141,8 @@ static float g_nvfp4_a = NVFP4_A0;
 static float g_nvfp4_b = NVFP4_B0;
 static std::mutex g_nvfp4_cfg_mutex;
 static std::mutex g_nvfp4_stream_mutex;
-static std::unordered_map<void *, cudaStream_t> g_nvfp4_streams;
+// a stream belongs to the device that was current when it was created, so the key carries the device
+static std::map<std::pair<void *, int>, cudaStream_t> g_nvfp4_streams;
 static nvfp4_cuda_runtime_cfg g_nvfp4_cfg = {
     NVFP4_CUDA_CHOOSE46_ADAPTIVE,
     8,
@@ -241,8 +247,16 @@ static inline cudaStream_t nvfp4_resolve_stream(void * stream_key) {
         return (cudaStream_t) 0;
     }
 
+    using cudaGetDevice_t = int (*)(int *);
+    static const auto cudaGetDevice_fn = ggml_cuda_sym<cudaGetDevice_t>("cudaGetDevice");
+    int device = 0;
+    if (cudaGetDevice_fn == nullptr || cudaGetDevice_fn(&device) != 0) {
+        device = 0;
+    }
+    const std::pair<void *, int> key(stream_key, device);
+
     std::lock_guard<std::mutex> lock(g_nvfp4_stream_mutex);
-    auto it = g_nvfp4_streams.find(stream_key);
+    auto it = g_nvfp4_streams.find(key);
     if (it != g_nvfp4_streams.end()) {
         return it->second;
     }
@@ -257,7 +271,7 @@ static inline cudaStream_t nvfp4_resolve_stream(void * stream_key) {
         }
     }
 
-    g_nvfp4_streams.emplace(stream_key, stream);
+    g_nvfp4_streams.emplace(key, stream);
     return stream;
 }
 
@@ -441,6 +455,17 @@ extern "C" void nvfp4_set_autotune_threads(int32_t n_threads) {
     }
 }
 
+extern "C" int nvfp4_cuda_device_count(void) {
+    const auto ggml_backend_cuda_get_device_count = ggml_cuda_sym<ggml_backend_cuda_get_device_count_t>("ggml_backend_cuda_get_device_count");
+    return ggml_backend_cuda_get_device_count ? ggml_backend_cuda_get_device_count() : 0;
+}
+
+extern "C" bool nvfp4_cuda_set_device(int device) {
+    using cudaSetDevice_t = int (*)(int);
+    static const auto cudaSetDevice_fn = ggml_cuda_sym<cudaSetDevice_t>("cudaSetDevice");
+    return cudaSetDevice_fn != nullptr && cudaSetDevice_fn(device) == 0;
+}
+
 extern "C" void nvfp4_clear_cuda_stream_cache(void) {
     std::lock_guard<std::mutex> lock(g_nvfp4_stream_mutex);
     g_nvfp4_streams.clear();
@@ -599,6 +624,19 @@ extern "C" bool mxfp6_e2m3_quantize_cuda_eval_to_tensor(
     return ggml_cuda_mxfp6_e2m3_quantize_eval_to_tensor(
         x, x_bf16, x_scale, tensor, plane_index, nrow, n_per_row, qw,
         header_weight_scale, header_input_scale, eval, nvfp4_resolve_stream(stream));
+}
+
+extern "C" bool mxfp6_e2m3_tensor_scale_search_cuda(
+    const float * sample_x, const float * sample_qw, int64_t sample_nb,
+    const float * candidates, int n_candidates, double * out_sse, void * stream) {
+    if (!nvfp4_cuda_available()) {
+        return false;
+    }
+    const auto fn = ggml_cuda_sym<ggml_cuda_mxfp6_e2m3_tensor_scale_search_t>("ggml_cuda_mxfp6_e2m3_tensor_scale_search");
+    if (!fn) {
+        return false;
+    }
+    return fn(sample_x, sample_qw, sample_nb, candidates, n_candidates, out_sse, nvfp4_resolve_stream(stream));
 }
 
 extern "C" bool ggml_cuda_quantize_classic(
@@ -778,6 +816,15 @@ extern "C" void nvfp4_set_autotune_threads(int32_t n_threads) {
 extern "C" void nvfp4_clear_cuda_stream_cache(void) {
 }
 
+extern "C" int nvfp4_cuda_device_count(void) {
+    return 0;
+}
+
+extern "C" bool nvfp4_cuda_set_device(int device) {
+    (void) device;
+    return false;
+}
+
 extern "C" bool nvfp4_quantize_cuda_cfg(
     const void * x, bool x_bf16, void * vy,
     int64_t nrow, int64_t n_per_row,
@@ -889,6 +936,14 @@ extern "C" bool mxfp6_e2m3_quantize_cuda_eval_to_tensor(
     (void) x; (void) x_bf16; (void) tensor; (void) plane_index;
     (void) nrow; (void) n_per_row; (void) qw; (void) x_scale;
     (void) header_weight_scale; (void) header_input_scale; (void) stream;
+    return false;
+}
+
+extern "C" bool mxfp6_e2m3_tensor_scale_search_cuda(
+    const float * sample_x, const float * sample_qw, int64_t sample_nb,
+    const float * candidates, int n_candidates, double * out_sse, void * stream) {
+    (void) sample_x; (void) sample_qw; (void) sample_nb;
+    (void) candidates; (void) n_candidates; (void) out_sse; (void) stream;
     return false;
 }
 

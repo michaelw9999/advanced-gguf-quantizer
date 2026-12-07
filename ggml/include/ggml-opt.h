@@ -31,6 +31,7 @@ extern "C" {
         GGML_OPT_LOSS_TYPE_MEAN,
         GGML_OPT_LOSS_TYPE_SUM,
         GGML_OPT_LOSS_TYPE_CROSS_ENTROPY,
+        GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_SPARSE,
         GGML_OPT_LOSS_TYPE_MEAN_SQUARED_ERROR,
     };
 
@@ -77,6 +78,7 @@ extern "C" {
     enum ggml_opt_optimizer_type {
         GGML_OPT_OPTIMIZER_TYPE_ADAMW,
         GGML_OPT_OPTIMIZER_TYPE_SGD,
+        GGML_OPT_OPTIMIZER_TYPE_EXTERNAL,
 
         GGML_OPT_OPTIMIZER_TYPE_COUNT
     };
@@ -100,6 +102,45 @@ extern "C" {
     // userdata can be used to pass arbitrary data
     typedef struct ggml_opt_optimizer_params (*ggml_opt_get_optimizer_params)(void * userdata);
 
+    typedef bool (*ggml_opt_external_optimizer_step)(
+            struct ggml_tensor * param,
+            struct ggml_tensor * grad,
+            int64_t              optimizer_step,
+            void               * userdata,
+            char               * error,
+            size_t               error_size);
+
+    typedef bool (*ggml_opt_external_optimizer_finish)(
+            int64_t optimizer_step,
+            void  * userdata,
+            char  * error,
+            size_t  error_size);
+
+    enum ggml_opt_external_phase {
+        GGML_OPT_EXTERNAL_PHASE_VALIDATE = 1,
+        GGML_OPT_EXTERNAL_PHASE_UPDATE = 2,
+    };
+
+    typedef bool (*ggml_opt_external_optimizer_phase)(
+            int64_t optimizer_step,
+            int32_t phase,
+            void  * userdata,
+            char  * error,
+            size_t  error_size);
+
+    // Called after the complete forward/loss graph is built and before the
+    // backward graph is constructed. Returning false fails the allocation
+    // cleanly, without executing the graph or mutating parameters.
+    typedef bool (*ggml_opt_graph_validator)(
+            struct ggml_cgraph * graph,
+            void               * userdata,
+            char               * error,
+            size_t               error_size);
+
+    typedef bool (*ggml_opt_parameter_gradient_consumed)(
+            const struct ggml_tensor * parameter,
+            void                     * userdata);
+
     // returns the default optimizer params (constant, hard-coded values)
     // userdata is not used
     GGML_API struct ggml_opt_optimizer_params ggml_opt_get_default_optimizer_params(void * userdata);
@@ -121,12 +162,36 @@ extern "C" {
         enum ggml_opt_build_type build_type;
 
         int32_t opt_period; // after how many gradient accumulation steps an optimizer step should be done
+        int64_t initial_optimizer_step; // completed steps before this context (resume)
 
         ggml_opt_get_optimizer_params get_opt_pars;    // callback for calculating optimizer parameters
         void *                        get_opt_pars_ud; // userdata for calculating optimizer parameters
 
         // only GGML_OPT_OPTIMIZER_TYPE_ADAMW needs m, v momenta per parameter tensor
         enum ggml_opt_optimizer_type optimizer;
+
+        // Required only for GGML_OPT_OPTIMIZER_TYPE_EXTERNAL. The callback is
+        // invoked after accumulated F32 gradients have been computed and owns
+        // all packed-weight mutation and optimizer state.
+        ggml_opt_external_optimizer_step external_validate;
+        ggml_opt_external_optimizer_finish external_validate_finish;
+        ggml_opt_external_optimizer_step external_step;
+        void *                           external_step_ud;
+        ggml_opt_external_optimizer_finish external_finish;
+
+        ggml_opt_parameter_gradient_consumed parameter_gradient_consumed;
+        ggml_param_gradient_consumer_t       parameter_gradient_consumer;
+        ggml_param_gradient_finalizer_t      parameter_gradient_finalizer;
+        void                               * parameter_gradient_consumer_ud;
+        ggml_opt_external_optimizer_phase    external_phase;
+
+        ggml_opt_graph_validator graph_validator;
+        void *                   graph_validator_ud;
+
+        // 0 disables graph rematerialization. Positive values retain one
+        // layer-boundary activation per interval and recompute intervening
+        // pure forward nodes during backward.
+        int32_t activation_checkpoint_interval;
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -168,6 +233,7 @@ extern "C" {
     // get data from result, uncertainties are optional and can be ignored by passing NULL
     GGML_API void ggml_opt_result_ndata(   ggml_opt_result_t result, int64_t * ndata);                  // writes 1 value, number of datapoints
     GGML_API void ggml_opt_result_loss(    ggml_opt_result_t result, double  * loss,     double * unc); // writes 1 value
+    GGML_API bool ggml_opt_result_last_loss(ggml_opt_result_t result, double * loss); // writes the latest physical-batch loss
     GGML_API void ggml_opt_result_pred(    ggml_opt_result_t result, int32_t * pred);                   // writes ndata values
     GGML_API void ggml_opt_result_accuracy(ggml_opt_result_t result, double  * accuracy, double * unc); // writes 1 value
 
@@ -187,6 +253,8 @@ extern "C" {
 
     // do forward pass, increment result if not NULL, do backward pass if allocated
     GGML_API void ggml_opt_eval(ggml_opt_context_t opt_ctx, ggml_opt_result_t result);
+    GGML_API bool ggml_opt_eval_status(ggml_opt_context_t opt_ctx, ggml_opt_result_t result);
+    GGML_API const char * ggml_opt_last_error(ggml_opt_context_t opt_ctx);
 
     // ############################################################################
     // ## The high-level functions start here. They do not depend on any private ##

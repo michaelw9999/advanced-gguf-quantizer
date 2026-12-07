@@ -190,9 +190,12 @@ reproduction:
 
 ```toml
 [nvfp4.rsf]
-mode = "tensor"       # tensor | slice | expert | group
+mode = "tensor"       # off | tensor | slice | expert | group
 depth = "exhaustive"  # normal | deep | deeper | exhaustive
 ```
+
+`mode = "off"` (`--selector-rsf-mode off`) keeps a preset's policy without RSF:
+the encoder searches only its a/b scale parameters.
 
 RSF variants are shortlisted by the existing proxy path and measured directly
 instead of carrying parallel non-RSF siblings through the selector. When a KLD

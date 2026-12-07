@@ -1,0 +1,35 @@
+# Qwen3.8-Flash-Next (arch qwen4exp), one cheap pass from BF16: no imatrix, no KLD, no selector, no RSF.
+# COPY base: every tensor keeps its source type (BF16 matrices, F32 routers/norms/conv/A/dt) except
+#  - routed experts of blocks 0-43: NVFP4, the fixed adaptive four-over-six policy (preset "baseline") with only
+#    the encoder's a/b scale search (RSF off; input scale 1.0, no imatrix),
+#  - the n-gram table per_layer_token_embd ([160, 320001536], 102 GB BF16): Q4_0, streamed in chunks on the CPU
+#    (its rows of 160 are not a multiple of the NVFP4 block of 64).
+# Experts of blocks 44-47 and the small 2-D tensors stay BF16 here (or can be overridden to MXFP8/Q8_0 as desired).
+version = 1
+
+[target]
+precision_mode = "NVFP4"
+
+[quantizer]
+enabled = false
+require_kld = false
+require_corpus = false
+require_imatrix = false
+
+[io]
+input = "Qwen3.8-Flash-Next-256e-bf16.gguf"
+output = "Qwen3.8-Flash-Next-256e-agq.gguf"
+
+[base]
+ftype = "NVFP4"
+copy_only = true
+
+[tensor_overrides]
+entries = ["blk\\.([0-9]|[1-3][0-9]|4[0-3])\\.ffn_(gate|up|down)_exps\\.weight=nvfp4", "per_layer_token_embd\\.weight=q4_0"]
+
+[nvfp4]
+preset = "baseline"
+input_scale_policy = "identity"
+
+[nvfp4.rsf]
+mode = "off"

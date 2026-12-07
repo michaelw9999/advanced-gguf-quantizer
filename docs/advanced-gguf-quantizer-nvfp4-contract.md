@@ -53,8 +53,8 @@ The logical NVFP4 block stores 64 values:
 - one UE4M3 scale byte per subblock;
 - packed FP4 E2M1 nibbles for the values.
 
-The CUDA encoder may repack this logical format into a Blackwell-friendly
-resident layout for runtime use, but the GGUF writer contract remains explicit:
+The CUDA runtime executes directly on this canonical `block_nvfp4` layout on
+Blackwell and older GPUs, while the GGUF writer contract remains explicit:
 weights plus auxiliary scale tensors.
 
 ## Four-Over-Six Policy

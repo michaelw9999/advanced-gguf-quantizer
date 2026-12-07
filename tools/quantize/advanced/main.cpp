@@ -115,7 +115,7 @@ static void usage() {
         "  advanced-gguf-quantizer project add-candidates <project.bwqproj> <manifest.jsonl>\n"
         "  advanced-gguf-quantizer project record-metrics <project.bwqproj> --variant ID --json '{...}'\n"
         "  advanced-gguf-quantizer project export-metrics <project.bwqproj> [--output metrics.jsonl]\n"
-        "  advanced-gguf-quantizer size --params-b N [--precision-mode NVFP4|MXFP6|MXFP8|NVFP4_MXFP6] [--vram-gb N] [--ram-gb N]\n"
+        "  advanced-gguf-quantizer size --params-b N [--precision-mode NVFP4|MXFP6|MXFP8|NVFP4_MXFP6|NVFP4_MXFP8|MXFP8_NVFP4] [--vram-gb N] [--ram-gb N]\n"
         "  advanced-gguf-quantizer run <recipe.toml> [--yes] [--project project] [--variant id] [--set path=value...]\n"
         "  advanced-gguf-quantizer shell\n"
         "  advanced-gguf-quantizer wizard [--output recipe.toml] [--run] [--yes]\n\n"
@@ -123,10 +123,13 @@ static void usage() {
         "  llama-quantize is the retained model-writing engine used by run/plan.\n\n"
         "profiles:\n"
         "  nvfp4\n"
+        "  nvfp4_pure\n"
         "  mxfp6\n"
         "  mxfp8\n"
         "  nvfp4_mxfp6\n"
         "  mxfp6-primary\n"
+        "  nvfp4_mxfp8\n"
+        "  mxfp8_nvfp4\n"
         "  q8_0\n\n"
         "MXFP6_E2M3 is experimental and unsupported by NVIDIA/llama.cpp.\n"
         "Future official MXFP6 formats may differ, so GGUFs made here may not\n"
@@ -362,8 +365,9 @@ static std::string profile_validation_summary(
     const bool expects_nvfp4 =
         quant_type_uses_nvfp4(recipe.target.precision_mode) ||
         quant_type_uses_nvfp4(recipe.base.ftype);
-    const bool scale_ok = output == nullptr || !expects_nvfp4 || output->nvfp4_tensors == 0 ||
-        (output->scale_tensors >= output->nvfp4_tensors && output->input_scale_tensors >= output->nvfp4_tensors);
+    const bool scale_ok = output == nullptr || !expects_nvfp4 || output->nvfp4_aux_scale_expected == 0 ||
+        (output->scale_tensors >= output->nvfp4_aux_scale_expected &&
+         output->input_scale_tensors >= output->nvfp4_aux_scale_expected);
     std::string mtp_policy = recipe.base.mtp_tensor_type;
     if (mtp_policy.empty()) {
         if (quant_type_uses_mxfp6(recipe.base.ftype) && !quant_type_uses_nvfp4(recipe.base.ftype)) {
@@ -2703,6 +2707,34 @@ static void apply_vram_target(
             recipe.nv4mx6.mx6_penalty = "5.0";
             recipe.rescue.budget_mb = "0";
         }
+    } else if ((quant_type == "NVFP4_MXFP8" || quant_type == "MXFP8_NVFP4") && params_b > 0.0 && weight_budget_gib > 0.0) {
+        const double nv4_bpw = 4.5;
+        const double mx8_bpw = 8.25;
+        if (target_bpw >= mx8_bpw || quant_type == "MXFP8_NVFP4") {
+            recipe = bq::default_recipe("mxfp8_nvfp4");
+            recipe.target.precision_mode = "MXFP8_NVFP4";
+            recipe.target.model_params_b = params_b;
+            recipe.target.vram_gb = vram_gb;
+            recipe.target.ram_gb = ram_gb;
+            recipe.target.target_bpw = target_bpw;
+            recipe.target.weight_budget_gib = weight_budget_gib;
+            recipe.target.kv_cache_gib = kv_cache_gib;
+            recipe.target.activation_headroom_gib = activation_headroom_gib;
+            recipe.target.fit_to_vram = vram_gb > 0;
+            recipe.target.sizing_note = sizing_note;
+        } else if (target_bpw > nv4_bpw) {
+            const double mx8_fraction = std::clamp((target_bpw - nv4_bpw) / (mx8_bpw - nv4_bpw), 0.0, 1.0);
+            const double extra_mb = std::max(0.0, (weight_budget_gib - nv4_gib) * 1024.0);
+            recipe.nv4mx6.policy = "nv4_promote_mx8";
+            recipe.nv4mx6.mx6_penalty = mx8_fraction > 0.5 ? "8.5" : "9.5";
+            recipe.rescue.enabled = true;
+            recipe.rescue.type = "MXFP8";
+            recipe.rescue.budget_mb = std::to_string((int) std::round(extra_mb));
+        } else {
+            recipe.nv4mx6.policy = "nv4_promote_mx8";
+            recipe.nv4mx6.mx6_penalty = "10.5";
+            recipe.rescue.budget_mb = "0";
+        }
     } else if (quant_type == "NVFP4" && recipe.target.fit_to_vram) {
         recipe.rescue.enabled = false;
         recipe.rescue.top.clear();
@@ -2723,9 +2755,9 @@ static void apply_vram_target(
           << " bpw, Q6_K=" << assumed_bpw_for_type("Q6_K")
           << " bpw, Q8_0=" << assumed_bpw_for_type("Q8_0")
           << " bpw, BF16/F16=16.00 bpw";
-    if (quant_type == "NVFP4_MXFP6") {
+    if (quant_type == "NVFP4_MXFP6" || quant_type == "NVFP4_MXFP8" || quant_type == "MXFP8_NVFP4") {
         alloc << "; mixed policy=" << (recipe.nv4mx6.policy.empty() ? "auto" : recipe.nv4mx6.policy)
-              << ", mx6_penalty=" << (recipe.nv4mx6.mx6_penalty.empty() ? "auto" : recipe.nv4mx6.mx6_penalty)
+              << ", penalty=" << (recipe.nv4mx6.mx6_penalty.empty() ? "auto" : recipe.nv4mx6.mx6_penalty)
               << ", repair_type=" << (recipe.rescue.type.empty() ? "none" : recipe.rescue.type)
               << ", repair_budget_mb=" << (recipe.rescue.budget_mb.empty() ? "0" : recipe.rescue.budget_mb);
     }
@@ -2994,6 +3026,8 @@ static int size_main(int argc, char ** argv) {
     }
     if (precision_mode == "NVFP4_MXFP6") {
         std::cout << "suggested MXFP6 edit budget: " << recipe.rescue.budget_mb << " MiB\n";
+    } else if (precision_mode == "NVFP4_MXFP8" || precision_mode == "MXFP8_NVFP4") {
+        std::cout << "suggested MXFP8 edit budget: " << recipe.rescue.budget_mb << " MiB\n";
     }
     if (!inspect_path.empty()) {
         const bq::InspectSummary summary = bq::inspect_gguf(inspect_path);
@@ -4915,6 +4949,16 @@ static void shell_configure_target_budget(ShellState & state) {
                 state.recipe.rescue.budget_mb = std::to_string((int) std::round(extra_mb));
                 state.recipe.nv4mx6.policy = state.recipe.target.weight_budget_gib >= mx6_gib ? "mx6_demote_nv4" : "nv4_promote_mx6";
                 state.recipe.nv4mx6.mx6_penalty = state.recipe.target.weight_budget_gib >= mx6_gib ? "1.75" : "3.5";
+            }
+        } else if ((mode == "NVFP4_MXFP8" || mode == "MXFP8_NVFP4") && params_b > 0.0) {
+            const double nv4_gib = estimate_gib(params_b, 4.5);
+            const double mx8_gib = estimate_gib(params_b, 8.25);
+            if (state.recipe.target.weight_budget_gib > nv4_gib) {
+                const double extra_mb = std::max(0.0, (state.recipe.target.weight_budget_gib - nv4_gib) * 1024.0);
+                state.recipe.rescue.budget_mb = std::to_string((int) std::round(extra_mb));
+                const bool mx8_primary = mode == "MXFP8_NVFP4" || state.recipe.target.weight_budget_gib >= mx8_gib;
+                state.recipe.nv4mx6.policy = mx8_primary ? "mx8_demote_nv4" : "nv4_promote_mx8";
+                state.recipe.nv4mx6.mx6_penalty = mx8_primary ? "7.6" : "9.5";
             }
         } else if (mode == "NVFP4") {
             state.recipe.rescue.enabled = false;

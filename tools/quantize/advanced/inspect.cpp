@@ -35,6 +35,24 @@ struct InspectOptions {
     std::string path;
 };
 
+static bool has_nvfp4_aux_scale_slot(const std::string & name) {
+    if (name == "token_embd.weight" ||
+        name == "token_embd" ||
+        name == "output.weight" ||
+        name == "output" ||
+        name.find(".weight") == std::string::npos) {
+        return false;
+    }
+    return name.find(".attn_") != std::string::npos ||
+        name.find(".ffn_") != std::string::npos ||
+        name.find(".nextn.eh_proj.weight") != std::string::npos ||
+        name.find(".nextn.shared_head_head.weight") != std::string::npos ||
+        name.find(".ssm_in.weight") != std::string::npos ||
+        name.find(".ssm_out.weight") != std::string::npos ||
+        name.find(".ssm_alpha.weight") != std::string::npos ||
+        name.find(".ssm_beta.weight") != std::string::npos;
+}
+
 static void inspect_usage() {
     std::cout <<
         "usage:\n"
@@ -205,6 +223,9 @@ InspectSummary inspect_gguf(const std::string & path) {
 
         if (type == GGML_TYPE_NVFP4) {
             ++summary.nvfp4_tensors;
+            if (has_nvfp4_aux_scale_slot(name)) {
+                ++summary.nvfp4_aux_scale_expected;
+            }
         } else if (type == GGML_TYPE_MXFP6_E2M3) {
             ++summary.mxfp6_tensors;
         } else if (type == GGML_TYPE_MXFP8) {

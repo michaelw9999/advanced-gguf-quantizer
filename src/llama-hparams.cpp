@@ -268,3 +268,34 @@ uint32_t llama_hparams::n_layer() const {
 bool llama_hparams::use_mrope() const {
     return rope_sections[0] > 0 && rope_sections[1] > 0;
 }
+
+bool llama_hparams::is_ple(uint32_t il) const {
+    return il < n_layer_all && is_ple_impl[il];
+}
+
+uint32_t llama_hparams::ple_conv_state() const {
+    if (ple_n_heads == 0 || ple_conv_kernel == 0) {
+        return 0;
+    }
+
+    // dilation equals the n-gram size, matching the reference module
+    return (ple_conv_kernel - 1) * ple_ngram_size * dsv4_hc_mult * n_embd;
+}
+
+uint32_t llama_hparams::n_ff_exp_layer(uint32_t il) const {
+    if (il < n_layer_all && n_ff_exp_arr[il] > 0) {
+        return n_ff_exp_arr[il];
+    }
+    return n_ff_exp;
+}
+
+uint32_t llama_hparams::kv_source(uint32_t il) const {
+    return il < n_layer_all && kv_source_impl[il] > 0 ? kv_source_impl[il] : il;
+}
+
+bool llama_hparams::has_rope(uint32_t il) const {
+    if (il < n_layer_all && rope_pattern[il] != 0) {
+        return rope_pattern[il] != 2; // 0 = default (true), 1 = true, 2 = NoPE
+    }
+    return true;
+}

@@ -25,6 +25,8 @@ function(advanced_quantizer_build source)
     endif()
 endfunction()
 
+advanced_quantizer_test(test-nvfp4-sample-index.cpp)
+advanced_quantizer_test(test-nvfp4-refine-schedule.cpp)
 advanced_quantizer_test(test-quantize-fns.cpp)
 advanced_quantizer_test(test-quantize-perf.cpp)
 if (TARGET ggml-cuda)

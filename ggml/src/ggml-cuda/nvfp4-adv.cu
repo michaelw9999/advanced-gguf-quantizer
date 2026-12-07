@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "convert.cuh"
 #include "ggml-cuda.h"
+#include "nvfp4-sample-index.h"
+#include "nvfp4-refine-schedule.h"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include <cub/cub.cuh>
@@ -13,7 +15,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -141,6 +146,14 @@ GGML_BACKEND_API bool ggml_cuda_mxfp6_e2m3_quantize_eval_to_tensor(
         float header_weight_scale,
         float header_input_scale,
         nvfp4_cuda_eval_result * eval,
+        cudaStream_t stream);
+GGML_BACKEND_API bool ggml_cuda_mxfp6_e2m3_tensor_scale_search(
+        const float * sample_x,
+        const float * sample_qw,
+        int64_t sample_nb,
+        const float * candidates,
+        int n_candidates,
+        double * out_sse,
         cudaStream_t stream);
 GGML_BACKEND_API bool ggml_cuda_quantize_classic_impl(
         int32_t type,
@@ -651,8 +664,14 @@ struct nvfp4_cuda_autotune_tls {
     size_t d_rel_obj_sorted_cap = 0;
     void * d_sort_temp_buf = nullptr;
     size_t d_sort_temp_cap = 0;
+    int * d_sort_offsets_buf = nullptr;
+    size_t d_sort_offsets_cap = 0;
+    void * d_rsf_hints_buf = nullptr;
+    size_t d_rsf_hints_cap = 0;
     nvfp4_cuda_tune_eval_accum * d_tune_eval_buf = nullptr;
     size_t d_tune_eval_cap = 0;
+    double * d_tune_partial_buf = nullptr;
+    size_t d_tune_partial_cap = 0;
     const float * loaded_x = nullptr;
     const float * loaded_qw = nullptr;
     int64_t loaded_nb = 0;
@@ -668,7 +687,10 @@ struct nvfp4_cuda_autotune_tls {
         ggml_cuda_nvfp4_release_typed_buf(&d_rel_obj_buf, &d_rel_obj_cap);
         ggml_cuda_nvfp4_release_typed_buf(&d_rel_obj_sorted_buf, &d_rel_obj_sorted_cap);
         ggml_cuda_nvfp4_release_buf(&d_sort_temp_buf, &d_sort_temp_cap);
+        ggml_cuda_nvfp4_release_typed_buf(&d_sort_offsets_buf, &d_sort_offsets_cap);
+        ggml_cuda_nvfp4_release_buf(&d_rsf_hints_buf, &d_rsf_hints_cap);
         ggml_cuda_nvfp4_release_typed_buf(&d_tune_eval_buf, &d_tune_eval_cap);
+        ggml_cuda_nvfp4_release_typed_buf(&d_tune_partial_buf, &d_tune_partial_cap);
         loaded_x = nullptr;
         loaded_qw = nullptr;
         loaded_nb = 0;
@@ -712,6 +734,10 @@ struct mxfp6_e2m3_cuda_quant_tls {
     size_t d_y_cap = 0;
     nvfp4_cuda_eval_accum * d_eval_buf = nullptr;
     size_t d_eval_cap = 0;
+    float * d_tscale_cand_buf = nullptr;
+    size_t d_tscale_cand_cap = 0;
+    double * d_tscale_out_buf = nullptr;
+    size_t d_tscale_out_cap = 0;
 
     void reset() {
         ggml_cuda_nvfp4_release_buf(&d_x_buf, &d_x_cap);
@@ -719,6 +745,8 @@ struct mxfp6_e2m3_cuda_quant_tls {
         ggml_cuda_nvfp4_release_typed_buf(&d_compact_buf, &d_compact_cap);
         ggml_cuda_nvfp4_release_typed_buf(&d_y_buf, &d_y_cap);
         ggml_cuda_nvfp4_release_typed_buf(&d_eval_buf, &d_eval_cap);
+        ggml_cuda_nvfp4_release_typed_buf(&d_tscale_cand_buf, &d_tscale_cand_cap);
+        ggml_cuda_nvfp4_release_typed_buf(&d_tscale_out_buf, &d_tscale_out_cap);
     }
 
     ~mxfp6_e2m3_cuda_quant_tls() {
@@ -892,55 +920,11 @@ static __device__ __forceinline__ uint8_t nvfp4_cuda_best_index(const float v, c
         return 0;
     }
 
-    float best_err = FLT_MAX;
-    uint8_t best = 0;
-    for (int i = 0; i < 16; ++i) {
-        const float q = s * nvfp4_cuda_kvalue(i);
-        const float err = (v - q) * (v - q);
-        if (err < best_err) {
-            best_err = err;
-            best = (uint8_t) i;
-        }
-    }
-
-    return best;
-}
-
-static __device__ __forceinline__ float nvfp4_cuda_topk_abs_threshold(const float * x, int n, int topk) {
-    if (x == nullptr || n <= 0 || topk <= 0) {
-        return 0.0f;
-    }
-
-    const int k = topk > NVFP4_COMPAND_TOPK ? NVFP4_COMPAND_TOPK : topk;
-    float top[NVFP4_COMPAND_TOPK] = { 0.0f };
-    for (int i = 0; i < n; ++i) {
-        const float ax = fabsf(x[i]);
-        int pos = k;
-        for (int j = 0; j < k; ++j) {
-            if (ax > top[j]) {
-                pos = j;
-                break;
-            }
-        }
-        if (pos >= k) {
-            continue;
-        }
-        for (int j = k - 1; j > pos; --j) {
-            top[j] = top[j - 1];
-        }
-        top[pos] = ax;
-    }
-
-    return top[k - 1];
-}
-
-static __device__ __forceinline__ float nvfp4_cuda_qw16(const float * qw16, const int j) {
-    if (!qw16) {
-        return 1.0f;
-    }
-
-    const float w = qw16[j];
-    return (isfinite(w) && w > 0.0f) ? w : 0.0f;
+    const float av = fabsf(v);
+    const int mag =
+        (av > 0.25f * s) + (av > 0.75f * s) + (av > 1.25f * s) + (av > 1.75f * s) +
+        (av > 2.50f * s) + (av > 3.50f * s) + (av > 5.00f * s);
+    return (uint8_t) ((v < 0.0f && mag > 0) ? (mag | 8) : mag);
 }
 
 static __device__ __forceinline__ float nvfp4_cuda_fake_quantize_positive_e2m1(float x) {
@@ -971,224 +955,6 @@ static __device__ __forceinline__ float nvfp4_cuda_fake_quantize_signed_e2m1(con
     return copysignf(q, x);
 }
 
-static __device__ __forceinline__ float nvfp4_cuda_mse_16_for_scale_mit_w(
-        const float * x16,
-        const float * qw16,
-        const float scale) {
-    if (!(scale > 0.0f) || !isfinite(scale)) {
-        return FLT_MAX;
-    }
-
-    float sse = 0.0f;
-    for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-        const float w = nvfp4_cuda_qw16(qw16, i);
-        if (w == 0.0f) {
-            continue;
-        }
-
-        const float v = x16[i];
-        const float q = nvfp4_cuda_fake_quantize_signed_e2m1(v / scale);
-        const float e = q * scale - v;
-        sse += w * e * e;
-    }
-
-    return sse;
-}
-
-static __device__ __forceinline__ uint8_t nvfp4_cuda_adaptive_block_scale_4_or_6(
-        const float * x16,
-        const float * qw16,
-        const float d_fp32) {
-    const float eps        = 1e-20f;
-    const float m6_anchor  = 6.00f;
-    const float m4_anchor  = 4.00f;
-    const float u_guard    = 6.34f;
-    const float tail_thr   = 0.95f;
-    const int   tail_min   = 2;
-    const float gap_lo     = 4.8f;
-    const float gap_hi     = 5.20f;
-    const float gap_lambda = 0.00f;
-    const float top2_thr   = 0.92f;
-
-    if (!(d_fp32 > 0.0f) || !isfinite(d_fp32)) {
-        return 0;
-    }
-
-    float max_abs = 0.0f;
-    for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-        max_abs = fmaxf(max_abs, fabsf(x16[i]));
-    }
-    if (!(max_abs > 0.0f)) {
-        return 0;
-    }
-
-    const float sb6_ideal = (max_abs / m6_anchor) / d_fp32;
-    const float sb4_ideal = (max_abs / m4_anchor) / d_fp32;
-
-    const uint8_t b6 = nvfp4_cuda_fp32_to_ue4m3(sb6_ideal);
-    const uint8_t b4 = nvfp4_cuda_fp32_to_ue4m3(sb4_ideal);
-    if (b6 == b4) {
-        return b4;
-    }
-
-    const float s6u = 2.0f * nvfp4_cuda_ue4m3_to_fp32(b6);
-    const float s4u = 2.0f * nvfp4_cuda_ue4m3_to_fp32(b4);
-    if (s6u == 0.0f) {
-        return b4;
-    }
-    if (s4u == 0.0f) {
-        return b6;
-    }
-
-    const float scale6 = d_fp32 * s6u;
-    const float scale4 = d_fp32 * s4u;
-    const float u_max6 = max_abs / (scale6 + eps);
-
-    float max1 = 0.0f;
-    float max2 = 0.0f;
-    for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-        const float ax = fabsf(x16[i]);
-        if (ax > max1) {
-            max2 = max1;
-            max1 = ax;
-        } else if (ax > max2) {
-            max2 = ax;
-        }
-    }
-
-    int tail_cnt = 0;
-    const float tail_cut = tail_thr * max_abs;
-    for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-        if (fabsf(x16[i]) >= tail_cut) {
-            ++tail_cnt;
-        }
-    }
-
-    float l6 = nvfp4_cuda_mse_16_for_scale_mit_w(x16, qw16, scale6);
-    const float l4 = nvfp4_cuda_mse_16_for_scale_mit_w(x16, qw16, scale4);
-
-    if (max2 >= top2_thr * max1) {
-        const float u6_2 = max2 / (scale6 + eps);
-        if (u6_2 >= gap_lo && u6_2 <= gap_hi) {
-            l6 += gap_lambda * (scale6 * scale6);
-        }
-    }
-    if (u_max6 > u_guard) {
-        l6 += gap_lambda * (scale6 * scale6);
-    }
-
-    if (tail_cnt >= tail_min) {
-        for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-            const float ua = fabsf(x16[i] / (scale6 + eps));
-            if (ua >= gap_lo && ua <= gap_hi) {
-                l6 += gap_lambda * (scale6 * scale6);
-            }
-        }
-    }
-
-    return (l4 < l6) ? b4 : b6;
-}
-
-static __device__ __forceinline__ float nvfp4_cuda_pick_subblock_fp8_cap(
-        const float * x16,
-        const float * qw16,
-        const float d_fp32,
-        const float max_fp8_high,
-        const float max_fp8_low,
-        uint8_t * picked_scale) {
-    const float high = (isfinite(max_fp8_high) && max_fp8_high > 0.0f) ? max_fp8_high : 448.0f;
-    const float low = (isfinite(max_fp8_low) && max_fp8_low > 0.0f) ? fminf(max_fp8_low, high) : high;
-
-    if (!(d_fp32 > 0.0f) || !isfinite(d_fp32)) {
-        if (picked_scale != nullptr) {
-            *picked_scale = 0;
-        }
-        return high;
-    }
-
-    float max_abs = 0.0f;
-    for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-        max_abs = fmaxf(max_abs, fabsf(x16[j]));
-    }
-    if (!(max_abs > 0.0f)) {
-        if (picked_scale != nullptr) {
-            *picked_scale = 0;
-        }
-        return high;
-    }
-
-    const float sb6_ideal = (max_abs / 6.0f) / d_fp32;
-    const float sb4_ideal = (max_abs / 4.0f) / d_fp32;
-
-    const uint8_t b6 = nvfp4_cuda_fp32_to_ue4m3(sb6_ideal);
-    const uint8_t b4 = nvfp4_cuda_fp32_to_ue4m3(sb4_ideal);
-    const uint8_t b = nvfp4_cuda_adaptive_block_scale_4_or_6(x16, qw16, d_fp32);
-    if (picked_scale != nullptr) {
-        *picked_scale = b;
-    }
-
-    return (b == b4 && b4 != b6) ? low : high;
-}
-
-static __device__ __forceinline__ float nvfp4_cuda_subblock_sse_w_best(
-        const float * x16,
-        const float * qw16,
-        const float scale) {
-    if (!(scale > 0.0f) || !isfinite(scale)) {
-        float sse = 0.0f;
-        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-            const float w = nvfp4_cuda_qw16(qw16, j);
-            if (w == 0.0f) {
-                continue;
-            }
-            sse += w * x16[j] * x16[j];
-        }
-        return sse;
-    }
-
-    float sse = 0.0f;
-    for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-        const float w = nvfp4_cuda_qw16(qw16, j);
-        if (w == 0.0f) {
-            continue;
-        }
-
-        const float v = x16[j];
-        const uint8_t code = nvfp4_cuda_best_index(v, scale);
-        const float q = scale * nvfp4_cuda_kvalue(code);
-        const float e = v - q;
-        sse += w * e * e;
-    }
-
-    return sse;
-}
-
-static __device__ __forceinline__ float nvfp4_cuda_subblock_max_werr_w_best(
-        const float * x16,
-        const float * qw16,
-        const float scale) {
-    if (!(scale > 0.0f) || !isfinite(scale)) {
-        return 0.0f;
-    }
-
-    float max_werr = 0.0f;
-    for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-        const float w = nvfp4_cuda_qw16(qw16, j);
-        if (w == 0.0f) {
-            continue;
-        }
-
-        const float v = x16[j];
-        const uint8_t code = nvfp4_cuda_best_index(v, scale);
-        const float q = scale * nvfp4_cuda_kvalue(code);
-        const float e = v - q;
-        const float werr = w * e * e;
-        max_werr = fmaxf(max_werr, werr);
-    }
-
-    return max_werr;
-}
-
 static __device__ __forceinline__ bool nvfp4_cuda_scale_candidate_better(
         const float sse,
         const float max_werr,
@@ -1205,214 +971,343 @@ static __device__ __forceinline__ bool nvfp4_cuda_scale_candidate_better(
     return false;
 }
 
-static __device__ __forceinline__ float nvfp4_cuda_subblock_fit_scale_w_codes(
-        const float * x16,
-        const float * qw16,
-        const float q_scale,
-        const float fallback) {
+static __device__ __forceinline__ float nvfp4_hw16_reduce_max(unsigned mask, float v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(mask, v, offset, 16));
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float nvfp4_hw16_reduce_sum(unsigned mask, float v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(mask, v, offset, 16);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ double nvfp4_hw16_reduce_sum_f64(unsigned mask, double v) {
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(mask, v, offset, 16);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ void nvfp4_cuda_extract_top6_16lane(
+        unsigned hw_mask,
+        int lane,
+        int sub_hi_shift,
+        float ax,
+        float top[NVFP4_COMPAND_TOPK]) {
+    bool taken = false;
+#pragma unroll
+    for (int k = 0; k < NVFP4_COMPAND_TOPK; ++k) {
+        const float cand = taken ? -1.0f : ax;
+        const float mx = nvfp4_hw16_reduce_max(hw_mask, cand);
+        top[k] = mx > 0.0f ? mx : 0.0f;
+        const unsigned eq_mask = __ballot_sync(hw_mask, !taken && cand == mx) >> sub_hi_shift;
+        const int win_lane = __ffs(eq_mask) - 1;
+        if (lane == win_lane) {
+            taken = true;
+        }
+    }
+}
+
+static __device__ __forceinline__ float nvfp4_cuda_mse_16lane(
+        unsigned hw_mask,
+        float xv,
+        float wv,
+        float scale) {
+    if (!(scale > 0.0f) || !isfinite(scale)) {
+        return FLT_MAX;
+    }
+    const float inv_scale = 1.0f / scale;
+    float werr = 0.0f;
+    if (wv > 0.0f) {
+        const float q = nvfp4_cuda_fake_quantize_signed_e2m1(xv * inv_scale);
+        const float e = q * scale - xv;
+        werr = wv * e * e;
+    }
+    return nvfp4_hw16_reduce_sum(hw_mask, werr);
+}
+
+static __device__ __forceinline__ void nvfp4_cuda_eval_cand_16lane(
+        unsigned hw_mask,
+        float xv,
+        float wv,
+        float scale,
+        float * out_sse,
+        float * out_max_werr) {
+    if (!(scale > 0.0f) || !isfinite(scale)) {
+        const float werr = (wv > 0.0f && isfinite(xv)) ? (wv * xv * xv) : 0.0f;
+        *out_sse = nvfp4_hw16_reduce_sum(hw_mask, werr);
+        *out_max_werr = 0.0f;
+        return;
+    }
+    float werr = 0.0f;
+    if (wv > 0.0f && isfinite(xv)) {
+        const uint8_t code = nvfp4_cuda_best_index(xv, scale);
+        const float q = scale * nvfp4_cuda_kvalue(code);
+        const float e = xv - q;
+        werr = wv * e * e;
+    }
+    *out_sse = nvfp4_hw16_reduce_sum(hw_mask, werr);
+    *out_max_werr = nvfp4_hw16_reduce_max(hw_mask, werr);
+}
+
+static __device__ __forceinline__ float nvfp4_cuda_fit_scale_16lane(
+        unsigned hw_mask,
+        float xv,
+        float wv,
+        float q_scale,
+        float fallback) {
     if (!(q_scale > 0.0f) || !isfinite(q_scale)) {
         return fallback;
     }
-
-    double num = 0.0;
-    double den = 0.0;
-    for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-        const float w = nvfp4_cuda_qw16(qw16, i);
-        const float v = x16[i];
-        if (w == 0.0f || !isfinite(v)) {
-            continue;
-        }
-
-        const uint8_t code = nvfp4_cuda_best_index(v, q_scale);
+    double lnum = 0.0;
+    double lden = 0.0;
+    if (wv > 0.0f && isfinite(xv)) {
+        const uint8_t code = nvfp4_cuda_best_index(xv, q_scale);
         const double q = (double) nvfp4_cuda_kvalue(code);
-        num += (double) w * (double) v * q;
-        den += (double) w * q * q;
+        lnum = (double) wv * (double) xv * q;
+        lden = (double) wv * q * q;
     }
-
+    const double num = nvfp4_hw16_reduce_sum_f64(hw_mask, lnum);
+    const double den = nvfp4_hw16_reduce_sum_f64(hw_mask, lden);
     if (!(den > 1e-30) || !isfinite(num) || !isfinite(den)) {
         return fallback;
     }
-
     const float fitted = (float) (num / den);
     return (fitted > 0.0f && isfinite(fitted)) ? fitted : fallback;
 }
 
-static __device__ __forceinline__ void nvfp4_cuda_add_unique_scale_candidate(
-        uint8_t * candidates,
-        int * n_candidates,
-        const int max_candidates,
-        const int b,
-        const uint8_t cap_b) {
-    if (b < 0 || b > (int) cap_b || *n_candidates >= max_candidates) {
+static __device__ __forceinline__ void nvfp4_mask128_set(
+        uint64_t & mask_lo,
+        uint64_t & mask_hi,
+        int b,
+        uint8_t cap_b) {
+    if (b < 0 || b > (int) cap_b) {
         return;
     }
-    const uint8_t ub = (uint8_t) b;
-    for (int i = 0; i < *n_candidates; ++i) {
-        if (candidates[i] == ub) {
-            return;
-        }
-    }
-    candidates[*n_candidates] = ub;
-    ++(*n_candidates);
-}
-
-static __device__ __forceinline__ void nvfp4_cuda_add_fitted_scale_candidates(
-        const float * x16,
-        const float * qw16,
-        const float d,
-        const uint8_t from_b,
-        const uint8_t cap_b,
-        const int radius,
-        uint8_t * candidates,
-        int * n_candidates,
-        const int max_candidates) {
-    if (!(d > 0.0f) || !isfinite(d) || from_b == 0) {
-        return;
-    }
-
-    const float raw = nvfp4_cuda_ue4m3_to_fp32(from_b);
-    if (!(raw > 0.0f) || !isfinite(raw)) {
-        return;
-    }
-
-    const float scale = d * (2.0f * raw);
-    const float fitted = nvfp4_cuda_subblock_fit_scale_w_codes(x16, qw16, scale, scale);
-    const float fitted_raw = fitted / (2.0f * d);
-    if (!(fitted_raw > 0.0f) || !isfinite(fitted_raw)) {
-        return;
-    }
-
-    uint8_t fit_b = nvfp4_cuda_fp32_to_ue4m3(fitted_raw);
-    if (fit_b > cap_b) {
-        fit_b = cap_b;
-    }
-
-    const int r = radius < 0 ? 0 : radius;
-    for (int delta = -r; delta <= r; ++delta) {
-        nvfp4_cuda_add_unique_scale_candidate(candidates, n_candidates, max_candidates, (int) fit_b + delta, cap_b);
+    if (b < 64) {
+        mask_lo |= (1ULL << b);
+    } else {
+        mask_hi |= (1ULL << (b - 64));
     }
 }
 
-static __device__ __forceinline__ uint8_t nvfp4_cuda_refine_sbscale_fp8_rich_cap(
-        const float * x16,
-        const float * qw16,
-        const float d,
-        const uint8_t b_init,
-        const uint8_t cap_b,
-        const int refit_iters) {
-    if (!(d > 0.0f) || !isfinite(d)) {
+static __device__ __forceinline__ uint8_t nvfp4_cuda_quantize_subblock_16lane(
+        unsigned hw_mask,
+        int lane,
+        int sub_hi_shift,
+        float xv,
+        float wv,
+        int choose46_mode,
+        int refit_iters,
+        int use_compand_sat,
+        float cap_m6,
+        float cap_m4) {
+    const float ax = isfinite(xv) ? fabsf(xv) : 0.0f;
+    const float max_abs = nvfp4_hw16_reduce_max(hw_mask, ax);
+    if (max_abs < 1e-15f) {
         return 0;
     }
 
-    constexpr int max_candidates = 64;
-    constexpr int topk = 4;
-    uint8_t candidates[max_candidates];
-    int n_candidates = 0;
+    const float high_cap = (isfinite(cap_m6) && cap_m6 > 0.0f) ? cap_m6 : 448.0f;
+    const float low_cap_adaptive = (isfinite(cap_m4) && cap_m4 > 0.0f) ? fminf(cap_m4, high_cap) : high_cap;
+    const float low_cap_forced = (isfinite(cap_m4) && cap_m4 > 0.0f) ? fminf(cap_m4, high_cap) : 256.0f;
+    float max_fp8 = high_cap;
+    uint8_t ue = 0;
+    float fallback_anchor = 6.0f;
 
-    const uint8_t b0 = b_init > cap_b ? cap_b : b_init;
-    const int local_radius = refit_iters > 0 ? ((2 + refit_iters) < 8 ? (2 + refit_iters) : 8) : 2;
-    for (int delta = -local_radius; delta <= local_radius; ++delta) {
-        nvfp4_cuda_add_unique_scale_candidate(candidates, &n_candidates, max_candidates, (int) b0 + delta, cap_b);
-    }
-    if (refit_iters > 0) {
-        nvfp4_cuda_add_fitted_scale_candidates(
-            x16, qw16, d, b0, cap_b, 2,
-            candidates, &n_candidates, max_candidates);
-    }
-
-    float top[topk] = { 0.0f };
-    for (int i = 0; i < QK_NVFP4_SUB; ++i) {
-        if (!isfinite(x16[i])) {
-            continue;
+    if (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M6) {
+        fallback_anchor = 6.0f;
+        ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / 6.0f, max_fp8));
+    } else if (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M4) {
+        max_fp8 = low_cap_forced;
+        fallback_anchor = 4.0f;
+        ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / 4.0f, max_fp8));
+    } else {
+        const uint8_t b6 = nvfp4_cuda_fp32_to_ue4m3(max_abs / 6.0f);
+        const uint8_t b4 = nvfp4_cuda_fp32_to_ue4m3(max_abs / 4.0f);
+        if (b6 == b4) {
+            ue = b4;
+        } else {
+            const float s6u = 2.0f * nvfp4_cuda_ue4m3_to_fp32(b6);
+            const float s4u = 2.0f * nvfp4_cuda_ue4m3_to_fp32(b4);
+            if (s6u == 0.0f) {
+                ue = b4;
+            } else if (s4u == 0.0f) {
+                ue = b6;
+            } else {
+                const float l6 = nvfp4_cuda_mse_16lane(hw_mask, xv, wv, s6u);
+                const float l4 = nvfp4_cuda_mse_16lane(hw_mask, xv, wv, s4u);
+                ue = (l4 < l6) ? b4 : b6;
+            }
         }
-        const float a = fabsf(x16[i]);
-        for (int j = 0; j < topk; ++j) {
-            if (a > top[j]) {
-                for (int k = topk - 1; k > j; --k) {
-                    top[k] = top[k - 1];
-                }
-                top[j] = a;
-                break;
+        max_fp8 = (ue == b4 && b4 != b6) ? low_cap_adaptive : high_cap;
+        const float ue_fp = nvfp4_cuda_ue4m3_to_fp32(ue);
+        fallback_anchor = ue_fp <= 0.0f ? 6.0f : (max_abs / fmaxf(2.0f * ue_fp, 1e-20f) > 5.0f ? 6.0f : 4.0f);
+    }
+
+    uint8_t cap_b = nvfp4_cuda_fp32_to_ue4m3(max_fp8);
+    if (cap_b > 0x7E) {
+        cap_b = 0x7E;
+    }
+    if (ue > cap_b) {
+        ue = cap_b;
+    }
+
+    float top[NVFP4_COMPAND_TOPK];
+    nvfp4_cuda_extract_top6_16lane(hw_mask, lane, sub_hi_shift, ax, top);
+
+    if (use_compand_sat != 0) {
+        const float abs_q = top[NVFP4_COMPAND_TOPK - 1];
+        const float compand_scale = fminf(abs_q / NVFP4_E2M1_MAX_VALUE, max_fp8);
+        if (isfinite(compand_scale) && compand_scale > 0.0f) {
+            const uint8_t compand_b = nvfp4_cuda_fp32_to_ue4m3(compand_scale);
+            if (compand_b > ue && compand_b <= cap_b) {
+                ue = compand_b;
             }
         }
     }
 
-    static const float slots[] = { 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.5f, 1.0f };
-    constexpr int slot_radius = 1;
-    for (int t = 0; t < topk; ++t) {
+    // Refine sub-block UE4M3 scale with O(1) 128-bit candidate bitmask and fused 16-lane SSE/max_werr.
+    uint64_t cand_lo = 0;
+    uint64_t cand_hi = 0;
+    const uint8_t b0 = ue > cap_b ? cap_b : ue;
+    const int local_radius = refit_iters > 0 ? ((2 + refit_iters) < 8 ? (2 + refit_iters) : 8) : 2;
+    for (int delta = -local_radius; delta <= local_radius; ++delta) {
+        nvfp4_mask128_set(cand_lo, cand_hi, (int) b0 + delta, cap_b);
+    }
+
+    auto add_fitted_16lane = [&](uint8_t from_b, int radius, uint64_t & m_lo, uint64_t & m_hi) {
+        if (from_b == 0) {
+            return;
+        }
+        const float raw = nvfp4_cuda_ue4m3_to_fp32(from_b);
+        if (!(raw > 0.0f) || !isfinite(raw)) {
+            return;
+        }
+        const float scale = 2.0f * raw;
+        const float fitted = nvfp4_cuda_fit_scale_16lane(hw_mask, xv, wv, scale, scale);
+        const float fitted_raw = fitted * 0.5f;
+        if (!(fitted_raw > 0.0f) || !isfinite(fitted_raw)) {
+            return;
+        }
+        uint8_t fit_b = nvfp4_cuda_fp32_to_ue4m3(fitted_raw);
+        if (fit_b > cap_b) {
+            fit_b = cap_b;
+        }
+        for (int delta = -radius; delta <= radius; ++delta) {
+            nvfp4_mask128_set(m_lo, m_hi, (int) fit_b + delta, cap_b);
+        }
+    };
+
+    if (refit_iters > 0) {
+        add_fitted_16lane(b0, 2, cand_lo, cand_hi);
+    }
+
+    static constexpr float slots[7] = { 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.5f, 1.0f };
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
         if (!(top[t] > 0.0f)) {
             break;
         }
-        for (int s = 0; s < (int) (sizeof(slots) / sizeof(slots[0])); ++s) {
+#pragma unroll
+        for (int s = 0; s < 7; ++s) {
             const float anchor = top[t] / slots[s];
             if (!(anchor > 0.0f) || !isfinite(anchor)) {
                 continue;
             }
             const uint8_t b = nvfp4_cuda_fp32_to_ue4m3(anchor);
-            for (int delta = -slot_radius; delta <= slot_radius; ++delta) {
-                nvfp4_cuda_add_unique_scale_candidate(candidates, &n_candidates, max_candidates, (int) b + delta, cap_b);
-            }
+            nvfp4_mask128_set(cand_lo, cand_hi, (int) b - 1, cap_b);
+            nvfp4_mask128_set(cand_lo, cand_hi, (int) b,     cap_b);
+            nvfp4_mask128_set(cand_lo, cand_hi, (int) b + 1, cap_b);
         }
     }
-    static const float boundaries[] = { 3.5f, 2.5f, 1.75f, 1.25f, 0.75f };
-    for (int t = 0; t < 2 && t < topk; ++t) {
+    static constexpr float boundaries[5] = { 3.5f, 2.5f, 1.75f, 1.25f, 0.75f };
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
         if (!(top[t] > 0.0f)) {
             break;
         }
-        for (int s = 0; s < (int) (sizeof(boundaries) / sizeof(boundaries[0])); ++s) {
+#pragma unroll
+        for (int s = 0; s < 5; ++s) {
             const float anchor = top[t] / boundaries[s];
             if (!(anchor > 0.0f) || !isfinite(anchor)) {
                 continue;
             }
-            const uint8_t b = nvfp4_cuda_fp32_to_ue4m3(anchor);
-            nvfp4_cuda_add_unique_scale_candidate(candidates, &n_candidates, max_candidates, (int) b, cap_b);
+            nvfp4_mask128_set(cand_lo, cand_hi, (int) nvfp4_cuda_fp32_to_ue4m3(anchor), cap_b);
         }
     }
 
-    if (n_candidates <= 0) {
-        return b0;
-    }
+    uint8_t best_b = b0;
+    float best_score = FLT_MAX;
+    float best_max_werr = FLT_MAX;
+    bool have_best = false;
 
-    uint8_t best_b = candidates[0];
-    const float best_scale0 = d * (2.0f * nvfp4_cuda_ue4m3_to_fp32(best_b));
-    float best_score = nvfp4_cuda_subblock_sse_w_best(x16, qw16, best_scale0);
-    float best_max_werr = nvfp4_cuda_subblock_max_werr_w_best(x16, qw16, best_scale0);
-    for (int i = 1; i < n_candidates; ++i) {
-        const uint8_t b = candidates[i];
-        const float scale = d * (2.0f * nvfp4_cuda_ue4m3_to_fp32(b));
-        const float score = nvfp4_cuda_subblock_sse_w_best(x16, qw16, scale);
-        const float max_werr = nvfp4_cuda_subblock_max_werr_w_best(x16, qw16, scale);
-        if (nvfp4_cuda_scale_candidate_better(score, max_werr, best_score, best_max_werr)) {
-            best_score = score;
-            best_max_werr = max_werr;
-            best_b = b;
-        }
-    }
-
-    const int fit_rounds = refit_iters >= 16 ? 2 : (refit_iters > 0 ? 1 : 0);
-    for (int round = 0; round < fit_rounds; ++round) {
-        const int before_n = n_candidates;
-        const uint8_t before_b = best_b;
-        nvfp4_cuda_add_fitted_scale_candidates(
-            x16, qw16, d, best_b, cap_b, 1,
-            candidates, &n_candidates, max_candidates);
-        for (int i = before_n; i < n_candidates; ++i) {
-            const uint8_t b = candidates[i];
-            const float scale = d * (2.0f * nvfp4_cuda_ue4m3_to_fp32(b));
-            const float score = nvfp4_cuda_subblock_sse_w_best(x16, qw16, scale);
-            const float max_werr = nvfp4_cuda_subblock_max_werr_w_best(x16, qw16, scale);
-            if (nvfp4_cuda_scale_candidate_better(score, max_werr, best_score, best_max_werr)) {
+    auto eval_mask128 = [&](uint64_t m_lo, uint64_t m_hi) {
+        while (m_lo != 0ULL) {
+            const int bit = __ffsll((long long) m_lo) - 1;
+            m_lo &= (m_lo - 1ULL);
+            const uint8_t b = (uint8_t) bit;
+            const float scale = 2.0f * nvfp4_cuda_ue4m3_to_fp32(b);
+            float score = 0.0f;
+            float max_werr = 0.0f;
+            nvfp4_cuda_eval_cand_16lane(hw_mask, xv, wv, scale, &score, &max_werr);
+            if (!have_best || nvfp4_cuda_scale_candidate_better(score, max_werr, best_score, best_max_werr)) {
                 best_score = score;
                 best_max_werr = max_werr;
                 best_b = b;
+                have_best = true;
             }
         }
+        while (m_hi != 0ULL) {
+            const int bit = __ffsll((long long) m_hi) - 1;
+            m_hi &= (m_hi - 1ULL);
+            const uint8_t b = (uint8_t) (64 + bit);
+            const float scale = 2.0f * nvfp4_cuda_ue4m3_to_fp32(b);
+            float score = 0.0f;
+            float max_werr = 0.0f;
+            nvfp4_cuda_eval_cand_16lane(hw_mask, xv, wv, scale, &score, &max_werr);
+            if (!have_best || nvfp4_cuda_scale_candidate_better(score, max_werr, best_score, best_max_werr)) {
+                best_score = score;
+                best_max_werr = max_werr;
+                best_b = b;
+                have_best = true;
+            }
+        }
+    };
+
+    uint64_t tested_lo = cand_lo;
+    uint64_t tested_hi = cand_hi;
+    eval_mask128(cand_lo, cand_hi);
+
+    const int fit_rounds = refit_iters >= 16 ? 2 : (refit_iters > 0 ? 1 : 0);
+    for (int round = 0; round < fit_rounds; ++round) {
+        const uint8_t before_b = best_b;
+        uint64_t next_lo = 0;
+        uint64_t next_hi = 0;
+        add_fitted_16lane(best_b, 1, next_lo, next_hi);
+        next_lo &= ~tested_lo;
+        next_hi &= ~tested_hi;
+        tested_lo |= next_lo;
+        tested_hi |= next_hi;
+        eval_mask128(next_lo, next_hi);
         if (best_b == before_b) {
             break;
         }
     }
 
-    return best_b;
+    ue = have_best ? best_b : b0;
+    const float d_eff = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
+    if (!(d_eff > 0.0f) || !isfinite(d_eff)) {
+        ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / fallback_anchor, max_fp8));
+    }
+    return ue;
 }
 
 static __global__ void ggml_cuda_nvfp4_quantize_blocks_16x4(
@@ -1434,11 +1329,6 @@ static __global__ void ggml_cuda_nvfp4_quantize_blocks_16x4(
         return;
     }
 
-    __shared__ float s_x[QK_NVFP4];
-    __shared__ float s_qw[QK_NVFP4];
-    __shared__ uint8_t s_scales[QK_NVFP4 / QK_NVFP4_SUB];
-    __shared__ uint8_t s_qs[QK_NVFP4 / 2];
-
     const int64_t block_in_row = ib % row_blocks;
     const int64_t off = ib * QK_NVFP4 + tid;
 
@@ -1453,95 +1343,36 @@ static __global__ void ggml_cuda_nvfp4_quantize_blocks_16x4(
     if (x_scale != 1.0f) {
         xv *= (1.0f / x_scale);
     }
-    s_x[tid] = xv;
 
+    float wv = 1.0f;
     if (qw != nullptr) {
-        // Quantize-time imatrix weights are provided once per row shape, not once per tensor row.
-        // Reuse the per-row-shape block weights across all rows, matching the CPU path.
-        s_qw[tid] = qw[(size_t) block_in_row * QK_NVFP4 + (size_t) tid];
+        const float rw = qw[(size_t) block_in_row * QK_NVFP4 + (size_t) tid];
+        wv = (isfinite(rw) && rw > 0.0f) ? rw : 0.0f;
     }
-    __syncthreads();
 
     const int sub = tid / QK_NVFP4_SUB;
     const int lane = tid % QK_NVFP4_SUB;
+    const int sub_hi_shift = (sub & 1) ? 16 : 0;
+    const unsigned hw_mask = (sub & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+
+    const uint8_t ue = nvfp4_cuda_quantize_subblock_16lane(
+        hw_mask, lane, sub_hi_shift, xv, wv,
+        choose46_mode, refit_iters, use_compand_sat, cap_m6, cap_m4);
+
+    uint8_t my_code = 0;
+    if (ue != 0) {
+        const float d = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
+        if (d > 0.0f && isfinite(d)) {
+            my_code = nvfp4_cuda_best_index(xv, d);
+        }
+    }
+    const uint8_t hi_code = (uint8_t) __shfl_down_sync(hw_mask, (int) my_code, QK_NVFP4_SUB / 2, 16);
 
     if (lane == 0) {
-        const float * x16 = s_x + sub * QK_NVFP4_SUB;
-        const float * w16 = qw != nullptr ? (s_qw + sub * QK_NVFP4_SUB) : nullptr;
-
-        float max_abs = 0.0f;
-        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-            max_abs = fmaxf(max_abs, fabsf(x16[j]));
-        }
-
-        if (max_abs < 1e-15f) {
-            s_scales[sub] = 0;
-        } else {
-            float max_fp8 = (isfinite(cap_m6) && cap_m6 > 0.0f) ? cap_m6 : 448.0f;
-            uint8_t ue = 0;
-            float fallback_anchor = 6.0f;
-            if (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M6) {
-                fallback_anchor = 6.0f;
-                ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / 6.0f, max_fp8));
-            } else if (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M4) {
-                max_fp8 = (isfinite(cap_m4) && cap_m4 > 0.0f) ? fminf(cap_m4, max_fp8) : 256.0f;
-                fallback_anchor = 4.0f;
-                ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / 4.0f, max_fp8));
-            } else {
-                max_fp8 = nvfp4_cuda_pick_subblock_fp8_cap(x16, w16, 1.0f, cap_m6, cap_m4, &ue);
-                fallback_anchor = nvfp4_cuda_ue4m3_to_fp32(ue) <= 0.0f ? 6.0f : (max_abs / fmaxf(2.0f * nvfp4_cuda_ue4m3_to_fp32(ue), 1e-20f) > 5.0f ? 6.0f : 4.0f);
-            }
-
-            uint8_t cap_b = nvfp4_cuda_fp32_to_ue4m3(max_fp8);
-            if (cap_b > 0x7E) {
-                cap_b = 0x7E;
-            }
-            if (ue > cap_b) {
-                ue = cap_b;
-            }
-
-            if (use_compand_sat != 0) {
-                const float abs_q = nvfp4_cuda_topk_abs_threshold(x16, QK_NVFP4_SUB, NVFP4_COMPAND_TOPK);
-                const float compand_scale = fminf(abs_q / NVFP4_E2M1_MAX_VALUE, max_fp8);
-                if (isfinite(compand_scale) && compand_scale > 0.0f) {
-                    const uint8_t compand_b = nvfp4_cuda_fp32_to_ue4m3(compand_scale);
-                    if (compand_b > ue && compand_b <= cap_b) {
-                        ue = compand_b;
-                    }
-                }
-            }
-
-            ue = nvfp4_cuda_refine_sbscale_fp8_rich_cap(x16, w16, 1.0f, ue, cap_b, refit_iters);
-
-            const float d_eff = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
-            if (!(d_eff > 0.0f) || !isfinite(d_eff)) {
-                ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / fallback_anchor, max_fp8));
-            }
-
-            s_scales[sub] = ue;
-        }
+        y[ib].d[sub] = ue;
     }
-    __syncthreads();
-
     if (lane < QK_NVFP4_SUB / 2) {
-        const uint8_t ue = s_scales[sub];
-        uint8_t packed = 0;
-        if (ue != 0) {
-            const float d = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
-            const float * x16 = s_x + sub * QK_NVFP4_SUB;
-            const uint8_t x0 = nvfp4_cuda_best_index(x16[lane], d);
-            const uint8_t x1 = nvfp4_cuda_best_index(x16[lane + QK_NVFP4_SUB / 2], d);
-            packed = (uint8_t) (x0 | (x1 << 4));
-        }
-        s_qs[sub * (QK_NVFP4_SUB / 2) + lane] = packed;
-    }
-    __syncthreads();
-
-    if (tid < QK_NVFP4 / QK_NVFP4_SUB) {
-        y[ib].d[tid] = s_scales[tid];
-    }
-    if (tid < QK_NVFP4 / 2) {
-        y[ib].qs[tid] = s_qs[tid];
+        y[ib].qs[sub * (QK_NVFP4_SUB / 2) + lane] = (uint8_t) (my_code | (hi_code << 4));
     }
 }
 
@@ -1573,11 +1404,6 @@ static __global__ void ggml_cuda_nvfp4_quantize_blocks_16x4_batched(
         }
     }
 
-    __shared__ float s_x[QK_NVFP4];
-    __shared__ float s_qw[QK_NVFP4];
-    __shared__ uint8_t s_scales[QK_NVFP4 / QK_NVFP4_SUB];
-    __shared__ uint8_t s_qs[QK_NVFP4 / 2];
-
     const int64_t block_in_row = ib % row_blocks;
     const int64_t off = ib * QK_NVFP4 + tid;
 
@@ -1592,94 +1418,37 @@ static __global__ void ggml_cuda_nvfp4_quantize_blocks_16x4_batched(
     if (x_scale_cfg != 1.0f) {
         xv *= (1.0f / x_scale_cfg);
     }
-    s_x[tid] = xv;
 
+    float wv = 1.0f;
     if (qw != nullptr) {
-        s_qw[tid] = qw[(size_t) block_in_row * QK_NVFP4 + (size_t) tid];
+        const float rw = qw[(size_t) block_in_row * QK_NVFP4 + (size_t) tid];
+        wv = (isfinite(rw) && rw > 0.0f) ? rw : 0.0f;
     }
-    __syncthreads();
 
     const int sub = tid / QK_NVFP4_SUB;
     const int lane = tid % QK_NVFP4_SUB;
+    const int sub_hi_shift = (sub & 1) ? 16 : 0;
+    const unsigned hw_mask = (sub & 1) ? 0xFFFF0000u : 0x0000FFFFu;
 
-    if (lane == 0) {
-        const float * x16 = s_x + sub * QK_NVFP4_SUB;
-        const float * w16 = qw != nullptr ? (s_qw + sub * QK_NVFP4_SUB) : nullptr;
+    const uint8_t ue = nvfp4_cuda_quantize_subblock_16lane(
+        hw_mask, lane, sub_hi_shift, xv, wv,
+        cfg.choose46_mode, cfg.refit_iters, cfg.use_compand_sat, cfg.cap_m6, cfg.cap_m4);
 
-        float max_abs = 0.0f;
-        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-            max_abs = fmaxf(max_abs, fabsf(x16[j]));
-        }
-
-        if (max_abs < 1e-15f) {
-            s_scales[sub] = 0;
-        } else {
-            float max_fp8 = (isfinite(cfg.cap_m6) && cfg.cap_m6 > 0.0f) ? cfg.cap_m6 : 448.0f;
-            uint8_t ue = 0;
-            float fallback_anchor = 6.0f;
-            if (cfg.choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M6) {
-                fallback_anchor = 6.0f;
-                ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / 6.0f, max_fp8));
-            } else if (cfg.choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M4) {
-                max_fp8 = (isfinite(cfg.cap_m4) && cfg.cap_m4 > 0.0f) ? fminf(cfg.cap_m4, max_fp8) : 256.0f;
-                fallback_anchor = 4.0f;
-                ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / 4.0f, max_fp8));
-            } else {
-                max_fp8 = nvfp4_cuda_pick_subblock_fp8_cap(x16, w16, 1.0f, cfg.cap_m6, cfg.cap_m4, &ue);
-                fallback_anchor = nvfp4_cuda_ue4m3_to_fp32(ue) <= 0.0f ? 6.0f : (max_abs / fmaxf(2.0f * nvfp4_cuda_ue4m3_to_fp32(ue), 1e-20f) > 5.0f ? 6.0f : 4.0f);
-            }
-
-            uint8_t cap_b = nvfp4_cuda_fp32_to_ue4m3(max_fp8);
-            if (cap_b > 0x7E) {
-                cap_b = 0x7E;
-            }
-            if (ue > cap_b) {
-                ue = cap_b;
-            }
-
-            if (cfg.use_compand_sat != 0) {
-                const float abs_q = nvfp4_cuda_topk_abs_threshold(x16, QK_NVFP4_SUB, NVFP4_COMPAND_TOPK);
-                const float compand_scale = fminf(abs_q / NVFP4_E2M1_MAX_VALUE, max_fp8);
-                if (isfinite(compand_scale) && compand_scale > 0.0f) {
-                    const uint8_t compand_b = nvfp4_cuda_fp32_to_ue4m3(compand_scale);
-                    if (compand_b > ue && compand_b <= cap_b) {
-                        ue = compand_b;
-                    }
-                }
-            }
-
-            ue = nvfp4_cuda_refine_sbscale_fp8_rich_cap(x16, w16, 1.0f, ue, cap_b, cfg.refit_iters);
-
-            const float d_eff = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
-            if (!(d_eff > 0.0f) || !isfinite(d_eff)) {
-                ue = nvfp4_cuda_fp32_to_ue4m3(fminf(max_abs / fallback_anchor, max_fp8));
-            }
-
-            s_scales[sub] = ue;
+    uint8_t my_code = 0;
+    if (ue != 0) {
+        const float d = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
+        if (d > 0.0f && isfinite(d)) {
+            my_code = nvfp4_cuda_best_index(xv, d);
         }
     }
-    __syncthreads();
-
-    if (lane < QK_NVFP4_SUB / 2) {
-        const uint8_t ue = s_scales[sub];
-        uint8_t packed = 0;
-        if (ue != 0) {
-            const float d = 2.0f * nvfp4_cuda_ue4m3_to_fp32(ue);
-            const float * x16 = s_x + sub * QK_NVFP4_SUB;
-            const uint8_t x0 = nvfp4_cuda_best_index(x16[lane], d);
-            const uint8_t x1 = nvfp4_cuda_best_index(x16[lane + QK_NVFP4_SUB / 2], d);
-            packed = (uint8_t) (x0 | (x1 << 4));
-        }
-        s_qs[sub * (QK_NVFP4_SUB / 2) + lane] = packed;
-    }
-    __syncthreads();
+    const uint8_t hi_code = (uint8_t) __shfl_down_sync(hw_mask, (int) my_code, QK_NVFP4_SUB / 2, 16);
 
     block_nvfp4 * y_cfg = y + (size_t) cfg_idx * (size_t) nb_total;
-    if (tid < QK_NVFP4 / QK_NVFP4_SUB) {
-        y_cfg[ib].d[tid] = s_scales[tid];
+    if (lane == 0) {
+        y_cfg[ib].d[sub] = ue;
     }
-    if (tid < QK_NVFP4 / 2) {
-        y_cfg[ib].qs[tid] = s_qs[tid];
+    if (lane < QK_NVFP4_SUB / 2) {
+        y_cfg[ib].qs[sub * (QK_NVFP4_SUB / 2) + lane] = (uint8_t) (my_code | (hi_code << 4));
     }
 }
 
@@ -1754,180 +1523,17 @@ static __device__ __forceinline__ uint8_t mxfp6_e2m3_cuda_quant(float x, float i
 
     const int sign = x < 0.0f ? 0x20 : 0x00;
     const float ax = fabsf(x) * inv_scale;
-    static const float bounds[31] = {
-        0.0625f, 0.1875f, 0.3125f, 0.4375f, 0.5625f, 0.6875f, 0.8125f, 0.9375f,
-        1.0625f, 1.1875f, 1.3125f, 1.4375f, 1.5625f, 1.6875f, 1.8125f, 1.9375f,
-        2.125f, 2.375f, 2.625f, 2.875f, 3.125f, 3.375f, 3.625f, 3.875f,
-        4.25f, 4.75f, 5.25f, 5.75f, 6.25f, 6.75f, 7.25f,
-    };
-
-#pragma unroll
-    for (int i = 0; i < 31; ++i) {
-        if (ax < bounds[i] || (ax == bounds[i] && (i & 1) == 0)) {
-            return (uint8_t) (sign | i);
-        }
+    int mag;
+    if (ax < 1.9375f) {
+        mag = (int) rintf(ax * 8.0f);
+    } else if (ax < 3.875f) {
+        mag = 8 + (int) rintf(ax * 4.0f);
+    } else if (ax < 7.25f) {
+        mag = 16 + (int) rintf(ax * 2.0f);
+    } else {
+        mag = (ax > 7.25f) ? 31 : 30;
     }
-
-    return (uint8_t) (sign | 31);
-}
-
-static __device__ __forceinline__ void mxfp6_e2m3_cuda_add_candidate(uint8_t * candidates, int * n, int code) {
-    code = max(0, min(254, code));
-    const uint8_t c = (uint8_t) code;
-#pragma unroll
-    for (int i = 0; i < 256; ++i) {
-        if (i >= *n) {
-            break;
-        }
-        if (candidates[i] == c) {
-            return;
-        }
-    }
-    if (*n < 256) {
-        candidates[(*n)++] = c;
-    }
-}
-
-static __device__ __forceinline__ float mxfp6_e2m3_cuda_block_qw(
-        const float * qw,
-        int i,
-        float mean) {
-    if (qw == nullptr) {
-        return 1.0f;
-    }
-
-    constexpr float blend = 0.35f;
-    constexpr float power = 0.50f;
-    constexpr float min_w = 0.25f;
-    constexpr float max_w = 4.00f;
-
-    float w = isfinite(qw[i]) && qw[i] > 0.0f ? qw[i] : mean;
-    w = mean > 0.0f ? w / mean : 1.0f;
-    w = fminf(max_w, fmaxf(min_w, w));
-    if (power != 1.0f) {
-        w = powf(w, power);
-    }
-    return (1.0f - blend) + blend * w;
-}
-
-static __device__ __forceinline__ float mxfp6_e2m3_cuda_sse32(
-        const float * x,
-        const float * qw,
-        uint8_t scale_code) {
-    const float scale = mxfp6_e2m3_cuda_ue8m0_to_fp32(scale_code);
-    const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
-
-    float qw_mean = 1.0f;
-    if (qw != nullptr) {
-        float sum = 0.0f;
-        int npos = 0;
-#pragma unroll
-        for (int i = 0; i < QK_MXFP6_E2M3_SUB; ++i) {
-            if (isfinite(qw[i]) && qw[i] > 0.0f) {
-                sum += qw[i];
-                ++npos;
-            }
-        }
-        if (npos > 0 && sum > 0.0f) {
-            qw_mean = sum / npos;
-        }
-    }
-
-    float sse = 0.0f;
-#pragma unroll
-    for (int i = 0; i < QK_MXFP6_E2M3_SUB; ++i) {
-        const float xi = isfinite(x[i]) ? x[i] : 0.0f;
-        const float wi = mxfp6_e2m3_cuda_block_qw(qw, i, qw_mean);
-        const uint8_t q = mxfp6_e2m3_cuda_quant(xi, inv_scale);
-        const float deq = scale * mxfp6_e2m3_cuda_value(q);
-        const float err = xi - deq;
-        sse += wi * err * err;
-    }
-    return sse;
-}
-
-static __device__ __forceinline__ uint8_t mxfp6_e2m3_cuda_best_scale_code32(
-        const float * x,
-        const float * qw) {
-    float top[8] = { 0.0f };
-#pragma unroll
-    for (int i = 0; i < QK_MXFP6_E2M3_SUB; ++i) {
-        if (!isfinite(x[i])) {
-            continue;
-        }
-        const float a = fabsf(x[i]);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            if (a > top[j]) {
-                for (int k = 7; k > j; --k) {
-                    top[k] = top[k - 1];
-                }
-                top[j] = a;
-                break;
-            }
-        }
-    }
-
-    if (!(top[0] > 0.0f)) {
-        return 127;
-    }
-
-    uint8_t candidates[256];
-    int n_candidates = 0;
-
-    constexpr int radius = 8;
-    const uint8_t base = mxfp6_e2m3_cuda_fp32_to_ue8m0(top[0] / 7.5f);
-    for (int d = -radius; d <= radius; ++d) {
-        mxfp6_e2m3_cuda_add_candidate(candidates, &n_candidates, (int) base + d);
-    }
-
-    static const float slots[] = {
-        7.5f, 7.0f, 6.5f, 6.0f, 5.5f, 5.0f, 4.5f, 4.0f,
-        3.75f, 3.5f, 3.25f, 3.0f, 2.75f, 2.5f, 2.25f, 2.0f,
-        1.875f, 1.75f, 1.625f, 1.5f, 1.375f, 1.25f, 1.125f, 1.0f,
-        0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f,
-    };
-    constexpr int topk = 8;
-    constexpr int slot_radius = 4;
-    for (int t = 0; t < topk; ++t) {
-        if (!(top[t] > 0.0f)) {
-            break;
-        }
-        for (int s = 0; s < (int) (sizeof(slots) / sizeof(slots[0])); ++s) {
-            const uint8_t c0 = mxfp6_e2m3_cuda_fp32_to_ue8m0(top[t] / slots[s]);
-            for (int d = -slot_radius; d <= slot_radius; ++d) {
-                mxfp6_e2m3_cuda_add_candidate(candidates, &n_candidates, (int) c0 + d);
-            }
-        }
-    }
-
-    uint8_t best = candidates[0];
-    float best_sse = FLT_MAX;
-    for (int i = 0; i < n_candidates; ++i) {
-        const float sse = mxfp6_e2m3_cuda_sse32(x, qw, candidates[i]);
-        if (sse < best_sse) {
-            best_sse = sse;
-            best = candidates[i];
-        }
-    }
-
-    return best;
-}
-
-static __device__ __forceinline__ void mxfp6_e2m3_cuda_set_code(block_mxfp6_e2m3 * block, int i, uint8_t code) {
-    const int bit   = i * 6;
-    const int byte  = bit >> 3;
-    const int shift = bit & 7;
-    uint32_t v = (uint32_t) block->qs[0][byte];
-    if (byte + 1 < QK_MXFP6_E2M3_PACKED_BYTES) {
-        v |= (uint32_t) block->qs[0][byte + 1] << 8;
-    }
-    const uint32_t mask = (uint32_t) 0x3F << shift;
-    v = (v & ~mask) | (((uint32_t) code & 0x3F) << shift);
-    block->qs[0][byte] = (uint8_t) (v & 0xFF);
-    if (byte + 1 < QK_MXFP6_E2M3_PACKED_BYTES) {
-        block->qs[0][byte + 1] = (uint8_t) ((v >> 8) & 0xFF);
-    }
+    return (uint8_t) (sign | mag);
 }
 
 static __device__ __forceinline__ uint8_t mxfp6_e2m3_cuda_get_code(const block_mxfp6_e2m3 * block, int i) {
@@ -1939,6 +1545,119 @@ static __device__ __forceinline__ uint8_t mxfp6_e2m3_cuda_get_code(const block_m
         v |= (uint32_t) block->qs[0][byte + 1] << (8 - shift);
     }
     return (uint8_t) (v & 0x3F);
+}
+
+static __device__ __forceinline__ void mxfp6_e2m3_mask256_or_range(
+        uint32_t * cand_mask,
+        int c_lo,
+        int c_hi) {
+    c_lo = max(0, min(254, c_lo));
+    c_hi = max(0, min(254, c_hi));
+    const int w0 = c_lo >> 5;
+    const int w1 = c_hi >> 5;
+    const int b0 = c_lo & 31;
+    const int b1 = c_hi & 31;
+    if (w0 == w1) {
+        const int width = b1 - b0 + 1;
+        const uint32_t bits = (width >= 32) ? 0xFFFFFFFFu : (((1u << width) - 1u) << b0);
+        atomicOr(&cand_mask[w0], bits);
+    } else {
+        atomicOr(&cand_mask[w0], 0xFFFFFFFFu << b0);
+        const uint32_t hi_bits = (b1 >= 31) ? 0xFFFFFFFFu : ((1u << (b1 + 1)) - 1u);
+        atomicOr(&cand_mask[w1], hi_bits);
+    }
+}
+
+static __device__ __forceinline__ float mxfp6_e2m3_cuda_best_scale_warp32(
+        int tid,
+        float xv,
+        float wi,
+        uint32_t * s_cand_mask,
+        uint8_t * out_best_code) {
+    constexpr unsigned mask = 0xFFFFFFFFu;
+    const float ax = fabsf(xv);
+    float top[8];
+    bool taken = false;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float cand = taken ? -1.0f : ax;
+        float mx = cand;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_xor_sync(mask, mx, off));
+        }
+        top[k] = mx > 0.0f ? mx : 0.0f;
+        const unsigned eq = __ballot_sync(mask, !taken && cand == mx);
+        const int win = __ffs(eq) - 1;
+        if (tid == win) {
+            taken = true;
+        }
+    }
+
+    if (!(top[0] > 0.0f)) {
+        if (out_best_code != nullptr) {
+            *out_best_code = 127;
+        }
+        return 0.0f;
+    }
+
+    if (tid < 8) {
+        s_cand_mask[tid] = 0u;
+    }
+    __syncwarp();
+
+    if (tid == 0) {
+        const uint8_t base = mxfp6_e2m3_cuda_fp32_to_ue8m0(top[0] / 7.5f);
+        mxfp6_e2m3_mask256_or_range(s_cand_mask, (int) base - 8, (int) base + 8);
+    }
+
+    static constexpr float slots[31] = {
+        7.5f, 7.0f, 6.5f, 6.0f, 5.5f, 5.0f, 4.5f, 4.0f,
+        3.75f, 3.5f, 3.25f, 3.0f, 2.75f, 2.5f, 2.25f, 2.0f,
+        1.875f, 1.75f, 1.625f, 1.5f, 1.375f, 1.25f, 1.125f, 1.0f,
+        0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f,
+    };
+    if (tid < 31) {
+        const float inv_slot = 1.0f / slots[tid];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (!(top[t] > 0.0f)) {
+                break;
+            }
+            const uint8_t c0 = mxfp6_e2m3_cuda_fp32_to_ue8m0(top[t] * inv_slot);
+            mxfp6_e2m3_mask256_or_range(s_cand_mask, (int) c0 - 4, (int) c0 + 4);
+        }
+    }
+    __syncwarp();
+
+    uint8_t best = 127;
+    float best_sse = FLT_MAX;
+    for (int w = 0; w < 8; ++w) {
+        uint32_t bits = s_cand_mask[w];
+        while (bits != 0u) {
+            const int bit = __ffs(bits) - 1;
+            bits &= (bits - 1u);
+            const uint8_t c = (uint8_t) (w * 32 + bit);
+            const float scale = mxfp6_e2m3_cuda_ue8m0_to_fp32(c);
+            const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+            const uint8_t q = mxfp6_e2m3_cuda_quant(xv, inv_scale);
+            const float err = xv - scale * mxfp6_e2m3_cuda_value(q);
+            float sse = wi * err * err;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sse += __shfl_xor_sync(mask, sse, off);
+            }
+            if (sse < best_sse) {
+                best_sse = sse;
+                best = c;
+            }
+        }
+    }
+
+    if (out_best_code != nullptr) {
+        *out_best_code = best;
+    }
+    return best_sse;
 }
 
 static __global__ void ggml_cuda_mxfp6_e2m3_quantize_blocks_32(
@@ -1954,8 +1673,7 @@ static __global__ void ggml_cuda_mxfp6_e2m3_quantize_blocks_32(
         return;
     }
 
-    __shared__ float s_x[QK_MXFP6_E2M3];
-    __shared__ float s_qw[QK_MXFP6_E2M3];
+    __shared__ uint32_t s_cand_mask[8];
 
     const int64_t block_in_row = ib % row_blocks;
     const int64_t off = ib * QK_MXFP6_E2M3 + tid;
@@ -1971,26 +1689,82 @@ static __global__ void ggml_cuda_mxfp6_e2m3_quantize_blocks_32(
     if (x_scale != 1.0f) {
         xv *= (1.0f / x_scale);
     }
-    s_x[tid] = isfinite(xv) ? xv : 0.0f;
+    xv = isfinite(xv) ? xv : 0.0f;
 
+    float wi = 1.0f;
     if (qw != nullptr) {
-        s_qw[tid] = qw[(size_t) block_in_row * QK_MXFP6_E2M3 + (size_t) tid];
+        const float raw_w = qw[(size_t) block_in_row * QK_MXFP6_E2M3 + (size_t) tid];
+        const bool pos = isfinite(raw_w) && raw_w > 0.0f;
+        float sum = pos ? raw_w : 0.0f;
+        int npos = pos ? 1 : 0;
+#pragma unroll
+        for (int off_s = 16; off_s > 0; off_s >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off_s);
+            npos += __shfl_xor_sync(0xFFFFFFFFu, npos, off_s);
+        }
+        const float mean = (npos > 0 && sum > 0.0f) ? (sum / (float) npos) : 1.0f;
+        float w = pos ? (raw_w / mean) : 1.0f;
+        w = fminf(4.00f, fmaxf(0.25f, w));
+        wi = 0.65f + 0.35f * sqrtf(w);
     }
-    __syncthreads();
 
+    uint8_t best_e = 127;
+    (void) mxfp6_e2m3_cuda_best_scale_warp32(tid, xv, wi, s_cand_mask, &best_e);
+
+    const float scale = mxfp6_e2m3_cuda_ue8m0_to_fp32(best_e);
+    const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
+    const uint32_t q0 = (uint32_t) mxfp6_e2m3_cuda_quant(xv, inv_scale) & 0x3Fu;
+    const uint32_t q1 = __shfl_down_sync(0xFFFFFFFFu, q0, 1);
+    const uint32_t q2 = __shfl_down_sync(0xFFFFFFFFu, q0, 2);
+    const uint32_t q3 = __shfl_down_sync(0xFFFFFFFFu, q0, 3);
+
+    block_mxfp6_e2m3 & out = y[ib];
     if (tid == 0) {
-        block_mxfp6_e2m3 & out = y[ib];
-        out.e[0] = mxfp6_e2m3_cuda_best_scale_code32(s_x, qw != nullptr ? s_qw : nullptr);
-#pragma unroll
-        for (int i = 0; i < QK_MXFP6_E2M3_PACKED_BYTES; ++i) {
-            out.qs[0][i] = 0;
-        }
-        const float scale = mxfp6_e2m3_cuda_ue8m0_to_fp32(out.e[0]);
-        const float inv_scale = scale > 0.0f ? 1.0f / scale : 0.0f;
-#pragma unroll
-        for (int i = 0; i < QK_MXFP6_E2M3; ++i) {
-            mxfp6_e2m3_cuda_set_code(&out, i, mxfp6_e2m3_cuda_quant(s_x[i], inv_scale));
-        }
+        out.e[0] = best_e;
+    }
+    if ((tid & 3) == 0) {
+        const int g = tid >> 2;
+        const uint32_t packed = q0 | (q1 << 6) | (q2 << 12) | (q3 << 18);
+        out.qs[0][3 * g + 0] = (uint8_t) (packed & 0xFFu);
+        out.qs[0][3 * g + 1] = (uint8_t) ((packed >> 8) & 0xFFu);
+        out.qs[0][3 * g + 2] = (uint8_t) ((packed >> 16) & 0xFFu);
+    }
+}
+
+static __global__ void ggml_cuda_mxfp6_e2m3_tensor_scale_search_kernel(
+        const float * __restrict__ sample_x,
+        const float * __restrict__ sample_qw,
+        int64_t sample_nb,
+        const float * __restrict__ candidates,
+        int n_candidates,
+        double * __restrict__ out_sse) {
+    const int64_t ib = (int64_t) blockIdx.x;
+    const int ci = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    if (ib >= sample_nb || ci >= n_candidates || tid >= QK_MXFP6_E2M3) {
+        return;
+    }
+
+    const float ts = candidates[ci];
+    if (!(ts > 0.0f) || !isfinite(ts)) {
+        return;
+    }
+
+    __shared__ uint32_t s_cand_mask[8];
+
+    const int64_t off = ib * QK_MXFP6_E2M3 + tid;
+    float xv = sample_x[off] * (1.0f / ts);
+    xv = isfinite(xv) ? xv : 0.0f;
+
+    float wi = 1.0f;
+    if (sample_qw != nullptr) {
+        const float raw_w = sample_qw[off];
+        wi = (isfinite(raw_w) && raw_w > 0.0f) ? raw_w : 0.0f;
+    }
+
+    const float sse = mxfp6_e2m3_cuda_best_scale_warp32(tid, xv, wi, s_cand_mask, nullptr);
+    if (tid == 0) {
+        atomicAdd(&out_sse[ci], (double) ts * (double) ts * (double) sse);
     }
 }
 
@@ -3773,6 +3547,305 @@ struct nvfp4_rsf_subblock_hint {
     double priority;
 };
 
+static __device__ __forceinline__ double nvfp4_cuda_rsf_sse_f64_16lane(
+        unsigned hw_mask,
+        float xv,
+        float wv,
+        float scale) {
+    if (!(scale > 0.0f) || !isfinite(scale)) {
+        return 1e300;
+    }
+    double lerr = 0.0;
+    if (wv > 0.0f && isfinite(xv)) {
+        const uint8_t code = nvfp4_cuda_best_index(xv, scale);
+        const double e = (double) scale * (double) nvfp4_cuda_kvalue(code) - (double) xv;
+        lerr = (double) wv * e * e;
+    }
+    return nvfp4_hw16_reduce_sum_f64(hw_mask, lerr);
+}
+
+static __global__ void ggml_cuda_nvfp4_rsf_hints_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ qw,
+        int64_t sample_nb,
+        int choose46_mode,
+        float cap_m6,
+        float cap_m4,
+        nvfp4_rsf_subblock_hint * __restrict__ out_hints) {
+    const int64_t ib = (int64_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (ib >= sample_nb || tid >= QK_NVFP4) {
+        return;
+    }
+
+    const int64_t off = ib * QK_NVFP4 + tid;
+    const float xv = x[off];
+    float wv = 1.0f;
+    if (qw != nullptr) {
+        const float rw = qw[off];
+        wv = (isfinite(rw) && rw > 0.0f) ? rw : 0.0f;
+    }
+
+    const int sub = tid / QK_NVFP4_SUB;
+    const int lane = tid % QK_NVFP4_SUB;
+    const int sub_hi_shift = (sub & 1) ? 16 : 0;
+    const unsigned hw_mask = (sub & 1) ? 0xFFFF0000u : 0x0000FFFFu;
+
+    const float ax = isfinite(xv) ? fabsf(xv) : 0.0f;
+    const float max_abs = nvfp4_hw16_reduce_max(hw_mask, ax);
+    const unsigned eq_max = __ballot_sync(hw_mask, ax == max_abs) >> sub_hi_shift;
+    const int max_lane = __ffs(eq_max) - 1;
+    const float ax_for_max2 = (lane == max_lane) ? -1.0f : ax;
+    const float max2_raw = nvfp4_hw16_reduce_max(hw_mask, ax_for_max2);
+    const float max2 = max2_raw > 0.0f ? max2_raw : 0.0f;
+
+    const double lx2 = (wv > 0.0f && isfinite(xv)) ? ((double) wv * (double) xv * (double) xv) : 0.0;
+    const double lw = (wv > 0.0f && isfinite(xv)) ? (double) wv : 0.0;
+    const double x2 = nvfp4_hw16_reduce_sum_f64(hw_mask, lx2);
+    const double wsum = nvfp4_hw16_reduce_sum_f64(hw_mask, lw);
+
+    const int n_slots = (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M6 || choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M4) ? 1 : 2;
+    const int64_t base_hint_idx = (ib * (QK_NVFP4 / QK_NVFP4_SUB) + sub) * n_slots;
+
+    auto emit_slot = [&](int slot, float anchor, float cap) {
+        if (!(max_abs > 0.0f) || !(x2 > 0.0) || !(anchor > 0.0f) || !(cap > 0.0f) || !isfinite(anchor) || !isfinite(cap)) {
+            if (lane == 0) {
+                out_hints[base_hint_idx + slot] = { 0.0f, 0.0f, 0.0f, 0, -1.0 };
+            }
+            return;
+        }
+        const float ideal = max_abs / anchor;
+        const uint8_t code = nvfp4_cuda_fp32_to_ue4m3(fminf(ideal, cap));
+        const float raw = 2.0f * nvfp4_cuda_ue4m3_to_fp32(code);
+        if (!(raw > 0.0f)) {
+            if (lane == 0) {
+                out_hints[base_hint_idx + slot] = { 0.0f, 0.0f, 0.0f, 0, -1.0 };
+            }
+            return;
+        }
+        const double sse = nvfp4_cuda_rsf_sse_f64_16lane(hw_mask, xv, wv, raw);
+        const float fitted = nvfp4_cuda_fit_scale_16lane(hw_mask, xv, wv, raw, ideal);
+        const double fitted_sse = nvfp4_cuda_rsf_sse_f64_16lane(hw_mask, xv, wv, fitted);
+        if (lane == 0) {
+            const double denom = x2 > 1e-30 ? x2 : 1e-30;
+            const double rel = isfinite(sse) ? sse / denom : 0.0;
+            const double rms = sqrt(x2 / (wsum > 1e-30 ? wsum : 1e-30));
+            const double tail = (double) max_abs / (rms > 1e-30 ? rms : 1e-30);
+            const double top2 = max_abs > 0.0f ? (double) max2 / (double) max_abs : 0.0;
+            double priority = rel * (1.0 + 0.08 * (tail < 8.0 ? tail : 8.0)) + 0.02 * top2 + 1e-18 * x2;
+            if (isfinite(fitted_sse) && fitted_sse < sse) {
+                priority += 0.5 * (sse - fitted_sse) / denom;
+            }
+            out_hints[base_hint_idx + slot] = { ideal, fitted, cap, code, priority };
+        }
+    };
+
+    if (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M6) {
+        emit_slot(0, 6.0f, cap_m6);
+    } else if (choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M4) {
+        emit_slot(0, 4.0f, cap_m4);
+    } else {
+        emit_slot(0, 6.0f, cap_m6);
+        emit_slot(1, 4.0f, cap_m4);
+    }
+}
+
+static std::vector<float> nvfp4_collect_rsf_scale_muls_from_hints(
+        std::vector<nvfp4_rsf_subblock_hint> & hints,
+        const nvfp4_cuda_runtime_cfg & cfg) {
+    if (hints.empty()) {
+        return {};
+    }
+    const int rsf_depth = nvfp4_cuda_rsf_depth(&cfg);
+    const bool compact_rsf = (cfg.reserved_i32 & NVFP4_CUDA_FLAG_RSF) != 0;
+    const bool compact_scale_search = compact_rsf && rsf_depth <= NVFP4_CUDA_RSF_DEPTH_NORMAL;
+    const int analytic_top_subblocks = compact_scale_search
+        ? std::min(nvfp4_cuda_rsf_analytic_top_subblocks(rsf_depth), 768)
+        : nvfp4_cuda_rsf_analytic_top_subblocks(rsf_depth);
+    const int analytic_pool_size = compact_scale_search
+        ? std::min(nvfp4_cuda_rsf_analytic_pool_size(rsf_depth), 16)
+        : nvfp4_cuda_rsf_analytic_pool_size(rsf_depth);
+    const int code_radius = compact_scale_search
+        ? std::min(nvfp4_cuda_rsf_code_radius(rsf_depth), 2)
+        : nvfp4_cuda_rsf_code_radius(rsf_depth);
+
+    if ((int) hints.size() > analytic_top_subblocks) {
+        std::nth_element(hints.begin(), hints.begin() + analytic_top_subblocks, hints.end(),
+            [](const nvfp4_rsf_subblock_hint & a, const nvfp4_rsf_subblock_hint & b) {
+                return a.priority > b.priority;
+            });
+        hints.resize(analytic_top_subblocks);
+    }
+    std::sort(hints.begin(), hints.end(), [](const nvfp4_rsf_subblock_hint & a, const nvfp4_rsf_subblock_hint & b) {
+        return a.priority > b.priority;
+    });
+
+    struct candidate {
+        float scale_mul;
+        double score;
+    };
+    std::vector<candidate> candidates;
+    candidates.reserve((size_t) analytic_pool_size * 4);
+    auto add_candidate = [&](float scale_mul, double score) {
+        if (!(scale_mul > 0.0f) || !std::isfinite(scale_mul) || !(score > 0.0) || !std::isfinite(score)) {
+            return;
+        }
+        scale_mul = std::clamp(scale_mul, NVFP4_RSF_SCALE_MUL_MIN, NVFP4_RSF_SCALE_MUL_MAX);
+        if (std::fabs(scale_mul - 1.0f) <= 1e-5f) {
+            return;
+        }
+        for (candidate & cand : candidates) {
+            const float tol = 5e-4f * std::max(1.0f, std::max(std::fabs(cand.scale_mul), std::fabs(scale_mul)));
+            if (std::fabs(cand.scale_mul - scale_mul) <= tol) {
+                cand.score += score;
+                return;
+            }
+        }
+        candidates.push_back({ scale_mul, score });
+    };
+
+    auto add_candidate_window = [&](float target, int center, float cap, double priority, int radius) {
+        if (!(target > 0.0f) || !std::isfinite(target)) {
+            return;
+        }
+        for (int delta = -code_radius; delta <= code_radius; ++delta) {
+            if (std::abs(delta) > radius) {
+                continue;
+            }
+            const int code = center + delta;
+            if (code <= 0 || code >= 0x7F) {
+                continue;
+            }
+            const float raw = nvfp4_host_ue4m3_raw((uint8_t) code);
+            if (!(raw > 0.0f) || raw > cap * 1.001f) {
+                continue;
+            }
+            const double weight = priority / (1.0 + (double) std::abs(delta));
+            add_candidate(target / raw, weight);
+        }
+    };
+
+    for (const nvfp4_rsf_subblock_hint & hint : hints) {
+        add_candidate_window(hint.ideal, (int) hint.code, hint.cap, hint.priority, code_radius);
+        if (hint.fitted > 0.0f && std::isfinite(hint.fitted)) {
+            const uint8_t fit_code = nvfp4_host_fp32_to_ue4m3(std::min(hint.fitted, hint.cap));
+            add_candidate_window(hint.fitted, (int) fit_code, hint.cap, 1.25 * hint.priority, std::max(1, code_radius / 2));
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const candidate & a, const candidate & b) {
+        return a.score > b.score;
+    });
+    if ((int) candidates.size() > analytic_pool_size) {
+        candidates.resize(analytic_pool_size);
+    }
+
+    std::vector<float> out;
+    out.reserve(candidates.size());
+    for (const candidate & cand : candidates) {
+        out.push_back(cand.scale_mul);
+    }
+    return out;
+}
+
+static bool nvfp4_cuda_collect_rsf_scale_muls(
+        const float * x,
+        const float * qw,
+        int64_t sample_nb,
+        const nvfp4_cuda_runtime_cfg & cfg,
+        std::vector<float> & out,
+        cudaStream_t stream) {
+    out.clear();
+    if (x == nullptr || sample_nb <= 0) {
+        return true;
+    }
+
+    auto & tls = g_nvfp4_cuda_autotune_tls;
+    const bool x_device = ggml_cuda_nvfp4_device_pointer(x);
+    const bool qw_device = qw != nullptr && ggml_cuda_nvfp4_device_pointer(qw);
+    const size_t bytes_x = (size_t) sample_nb * QK_NVFP4 * sizeof(float);
+    const size_t bytes_qw = qw != nullptr ? bytes_x : 0;
+
+    if ((!x_device && !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_x_sample_buf, &tls.d_x_sample_cap, bytes_x, "rsf hints cudaMalloc(x)")) ||
+        (bytes_qw != 0 && !qw_device && !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_qw_sample_buf, &tls.d_qw_sample_cap, bytes_qw, "rsf hints cudaMalloc(qw)"))) {
+        return false;
+    }
+
+    const float * d_x = x_device ? x : tls.d_x_sample_buf;
+    const float * d_qw = qw == nullptr ? nullptr : (qw_device ? qw : tls.d_qw_sample_buf);
+    if (!x_device || (qw != nullptr && !qw_device)) {
+        if (!(tls.loaded_x == x && tls.loaded_qw == qw && tls.loaded_nb == sample_nb)) {
+            if (!x_device) {
+                cudaError_t err = cudaMemcpyAsync(tls.d_x_sample_buf, x, bytes_x, cudaMemcpyHostToDevice, stream);
+                if (err != cudaSuccess) {
+                    nvfp4_cuda_log_failure("rsf hints H2D(x)", err);
+                    cudaGetLastError();
+                    return false;
+                }
+            }
+            if (qw != nullptr && !qw_device) {
+                cudaError_t err = cudaMemcpyAsync(tls.d_qw_sample_buf, qw, bytes_qw, cudaMemcpyHostToDevice, stream);
+                if (err != cudaSuccess) {
+                    nvfp4_cuda_log_failure("rsf hints H2D(qw)", err);
+                    cudaGetLastError();
+                    return false;
+                }
+            }
+            tls.loaded_x = x;
+            tls.loaded_qw = qw;
+            tls.loaded_nb = sample_nb;
+        }
+    }
+
+    const float cap_m6 = (std::isfinite(cfg.cap_m6) && cfg.cap_m6 > 0.0f) ? cfg.cap_m6 : 448.0f;
+    const float cap_m4_raw = (std::isfinite(cfg.cap_m4) && cfg.cap_m4 > 0.0f) ? cfg.cap_m4 : 256.0f;
+    const float cap_m4 = std::min(cap_m4_raw, cap_m6);
+    const int n_slots = (cfg.choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M6 || cfg.choose46_mode == NVFP4_CUDA_CHOOSE46_FORCE_M4) ? 1 : 2;
+    const int64_t total_hints = sample_nb * (QK_NVFP4 / QK_NVFP4_SUB) * n_slots;
+    const size_t bytes_hints = (size_t) total_hints * sizeof(nvfp4_rsf_subblock_hint);
+
+    if (!ggml_cuda_nvfp4_ensure_buf(&tls.d_rsf_hints_buf, &tls.d_rsf_hints_cap, bytes_hints, "rsf hints cudaMalloc(hints)")) {
+        return false;
+    }
+
+    ggml_cuda_nvfp4_rsf_hints_kernel<<<(unsigned int) sample_nb, QK_NVFP4, 0, stream>>>(
+        d_x, d_qw, sample_nb, cfg.choose46_mode, cap_m6, cap_m4,
+        (nvfp4_rsf_subblock_hint *) tls.d_rsf_hints_buf);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        nvfp4_cuda_log_failure("rsf hints kernel", err);
+        cudaGetLastError();
+        return false;
+    }
+
+    std::vector<nvfp4_rsf_subblock_hint> host_hints((size_t) total_hints);
+    err = cudaMemcpyAsync(host_hints.data(), tls.d_rsf_hints_buf, bytes_hints, cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) {
+        nvfp4_cuda_log_failure("rsf hints D2H", err);
+        cudaGetLastError();
+        return false;
+    }
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        nvfp4_cuda_log_failure("rsf hints sync", err);
+        cudaGetLastError();
+        return false;
+    }
+
+    size_t keep = 0;
+    for (size_t i = 0; i < host_hints.size(); ++i) {
+        if (host_hints[i].priority >= 0.0 && std::isfinite(host_hints[i].priority)) {
+            if (keep != i) {
+                host_hints[keep] = host_hints[i];
+            }
+            ++keep;
+        }
+    }
+    host_hints.resize(keep);
+    out = nvfp4_collect_rsf_scale_muls_from_hints(host_hints, cfg);
+    return true;
+}
+
 static bool nvfp4_host_copy_sample_for_rsf(
         const float * sample,
         bool device_sample,
@@ -4050,6 +4123,94 @@ static cudaStream_t nvfp4_cuda_worker_stream(cudaStream_t fallback_stream, bool 
     return g_nvfp4_cuda_stream_tls.stream ? g_nvfp4_cuda_stream_tls.stream : (fallback_stream ? fallback_stream : (cudaStream_t) 0);
 }
 
+// The eval workers of nvfp4_cuda_eval_requests_parallel live as long as the thread that calls it, so
+// each keeps its thread_local buffers and stream across calls. Fresh threads per call made every call
+// cudaMalloc and cudaFree all of its buffers (cudaFree synchronizes the whole device) and create and
+// destroy a stream, which serialized every concurrent encoder on the GPU.
+struct nvfp4_cuda_eval_pool {
+    std::vector<std::thread> threads;
+    std::mutex mutex;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    const std::function<void()> * job = nullptr;
+    uint64_t generation = 0;
+    int n_active = 0;
+    int n_pending = 0;
+    int device = 0;
+    bool quit = false;
+
+    void worker_main(int index) {
+        uint64_t seen = 0;
+        int bound_device = -1;
+        while (true) {
+            const std::function<void()> * fn = nullptr;
+            int dev = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_start.wait(lock, [&] { return quit || (generation != seen && index < n_active); });
+                if (quit) {
+                    return;
+                }
+                seen = generation;
+                fn = job;
+                dev = device;
+            }
+            if (bound_device != dev) {
+                // buffers and the stream belong to the device they were made on
+                g_nvfp4_cuda_autotune_tls.reset();
+                g_nvfp4_cuda_stream_tls.reset();
+                cudaSetDevice(dev);
+                bound_device = dev;
+            }
+            (*fn)();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (--n_pending == 0) {
+                    cv_done.notify_all();
+                }
+            }
+        }
+    }
+
+    // runs fn once on each of n_workers pool threads and returns when all have finished
+    void run(int n_workers, const std::function<void()> & fn) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            cudaGetLastError();
+            dev = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            while ((int) threads.size() < n_workers) {
+                const int index = (int) threads.size();
+                threads.emplace_back([this, index] { worker_main(index); });
+            }
+            job = &fn;
+            device = dev;
+            n_active = n_workers;
+            n_pending = n_workers;
+            ++generation;
+        }
+        cv_start.notify_all();
+        std::unique_lock<std::mutex> lock(mutex);
+        cv_done.wait(lock, [&] { return n_pending == 0; });
+        job = nullptr;
+    }
+
+    ~nvfp4_cuda_eval_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            quit = true;
+        }
+        cv_start.notify_all();
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+};
+
+static thread_local nvfp4_cuda_eval_pool g_nvfp4_cuda_eval_pool;
+
 struct nvfp4_cuda_sample_cache_handle {
     float * d_x = nullptr;
     float * d_tune_x = nullptr;
@@ -4057,57 +4218,9 @@ struct nvfp4_cuda_sample_cache_handle {
     int64_t n = 0;
 };
 
-static __device__ __forceinline__ int64_t nvfp4_cuda_selector_sample_block_index(
-        int64_t is,
-        int64_t sample_nb,
-        int64_t nb_total,
-        int64_t row_blocks,
-        int64_t sample_phase) {
-    if (nb_total <= 1 || sample_nb <= 1) {
-        return 0;
-    }
-    const int64_t phase_shift = sample_phase > 0 ? (sample_phase % nb_total) : 0;
-    if (row_blocks > 1 && nb_total > row_blocks && sample_nb >= 8) {
-        const int64_t global_nb = sample_nb / 2;
-        if (is < global_nb) {
-            const int64_t base = (is * (nb_total - 1)) / max((int64_t) 1, global_nb - 1);
-            return (base + phase_shift) % nb_total;
-        }
-        const int64_t nrows = nb_total / row_blocks;
-        const int64_t rowwise_nb = sample_nb - global_nb;
-        const int64_t row_group = max((int64_t) 1, (rowwise_nb + 3) / 4);
-        const int64_t js = is - global_nb;
-        const int64_t row_slot = js / 4;
-        const int64_t phase = (js + phase_shift) % 4;
-        const int64_t row_base = row_group <= 1 ? 0 : (row_slot * (nrows - 1)) / (row_group - 1);
-        const int64_t row = nrows > 0 ? (row_base + (phase_shift % max((int64_t) 1, nrows))) % nrows : 0;
-
-        int64_t block_in_row = 0;
-        switch ((int) phase) {
-            case 0: block_in_row = 0; break;
-            case 1: block_in_row = row_blocks / 3; break;
-            case 2: block_in_row = (2 * row_blocks) / 3; break;
-            default: block_in_row = row_blocks - 1; break;
-        }
-        return min(nb_total - 1, row * row_blocks + min(row_blocks - 1, block_in_row));
-    }
-    return ((is * (nb_total - 1)) / (sample_nb - 1) + phase_shift) % nb_total;
-}
-
-static __device__ __forceinline__ int64_t nvfp4_cuda_linear_sample_block_index(
-        int64_t is,
-        int64_t sample_nb,
-        int64_t nb_total,
-        int64_t phase) {
-    if (nb_total <= 1 || sample_nb <= 1) {
-        return 0;
-    }
-    const int64_t ib = (is * (nb_total - 1)) / (sample_nb - 1);
-    const int64_t phase_shift = phase > 0 ? (phase % nb_total) : 0;
-    return (ib + phase_shift) % nb_total;
-}
-
-static __device__ __forceinline__ float nvfp4_cuda_load_sample_src(
+// Widening conversion to float, so the value is exact for every supported
+// source type and matches what the old device-side gather produced.
+static inline float nvfp4_host_load_sample_src(
         const void * src,
         int32_t src_type,
         int64_t idx) {
@@ -4115,46 +4228,24 @@ static __device__ __forceinline__ float nvfp4_cuda_load_sample_src(
         return ((const float *) src)[idx];
     }
     if (src_type == GGML_TYPE_F16) {
-        return ggml_cuda_cast<float>(((const half *) src)[idx]);
+        return __half2float(((const __half *) src)[idx]);
     }
     if (src_type == GGML_TYPE_BF16) {
-        return ggml_cuda_cast<float>(((const nv_bfloat16 *) src)[idx]);
+        return __bfloat162float(((const nv_bfloat16 *) src)[idx]);
     }
     return 0.0f;
 }
 
-static __global__ void ggml_cuda_nvfp4_selector_sample_gather_kernel(
-        const void * __restrict__ src,
-        int32_t src_type,
-        const float * __restrict__ qw,
-        int64_t n_per_row,
-        int64_t nb_total,
-        int64_t row_blocks,
-        int64_t sample_nb,
-        int64_t sample_phase,
-        float tune_x_mul,
-        float * __restrict__ out_x,
-        float * __restrict__ out_tune_x,
-        float * __restrict__ out_qw) {
-    const int64_t is = (int64_t) blockIdx.x;
-    const int lane = (int) threadIdx.x;
-    if (is >= sample_nb || lane >= QK_NVFP4) {
-        return;
-    }
-    const int64_t src_block = nvfp4_cuda_selector_sample_block_index(is, sample_nb, nb_total, row_blocks, sample_phase);
-    const int64_t src_off = src_block * QK_NVFP4 + lane;
-    const int64_t dst_off = is * QK_NVFP4 + lane;
-    const float v = nvfp4_cuda_load_sample_src(src, src_type, src_off);
-    out_x[dst_off] = v;
-    if (out_tune_x != nullptr) {
-        out_tune_x[dst_off] = v * tune_x_mul;
-    }
-    if (out_qw != nullptr && qw != nullptr) {
-        const int64_t block_in_row = row_blocks > 0 ? src_block % row_blocks : 0;
-        out_qw[dst_off] = qw[block_in_row * QK_NVFP4 + lane];
-    }
-    (void) n_per_row;
-}
+// Reusable per-thread staging for the host gather. The selector calls the
+// sample cache from several patch workers at once, so this must be
+// thread_local rather than shared.
+struct nvfp4_cuda_sample_stage {
+    std::vector<float> x;
+    std::vector<float> tune_x;
+    std::vector<float> qw;
+};
+
+static thread_local nvfp4_cuda_sample_stage g_nvfp4_cuda_sample_stage;
 
 static __global__ void ggml_cuda_nvfp4_linear_sample_gather_kernel(
         const float * __restrict__ src,
@@ -4169,7 +4260,7 @@ static __global__ void ggml_cuda_nvfp4_linear_sample_gather_kernel(
     if (is >= sample_nb || lane >= QK_NVFP4) {
         return;
     }
-    const int64_t src_block = nvfp4_cuda_linear_sample_block_index(is, sample_nb, nb_total, phase);
+    const int64_t src_block = nvfp4_linear_sample_block_index(is, sample_nb, nb_total, phase);
     const int64_t src_off = src_block * QK_NVFP4 + lane;
     const int64_t dst_off = is * QK_NVFP4 + lane;
     out_x[dst_off] = src[src_off];
@@ -4279,40 +4370,57 @@ extern "C" bool ggml_cuda_nvfp4_sample_cache_create(
         return false;
     }
 
+    // The sample is a scattered set of QK_NVFP4-element blocks that is far
+    // smaller than the tensor it comes from (the selector only takes this path
+    // when sample_nb >= nb_total/32). Gathering on the host and uploading just
+    // the sample replaces a whole-tensor cudaMalloc + H2D + gather kernel +
+    // stream sync with one small copy, which matters because the selector
+    // rebuilds these samples for every candidate policy.
     cudaStream_t st = stream ? stream : 0;
     auto * handle = new nvfp4_cuda_sample_cache_handle();
-    void * d_src = nullptr;
-    float * d_qw_row = nullptr;
 
     auto cleanup = [&]() {
-        if (d_src != nullptr) {
-            cudaFree(d_src);
-            d_src = nullptr;
-        }
-        if (d_qw_row != nullptr) {
-            cudaFree(d_qw_row);
-            d_qw_row = nullptr;
-        }
         ggml_cuda_nvfp4_sample_cache_free(handle);
     };
 
-    const size_t bytes_src = (size_t) nrow * (size_t) n_per_row * type_size;
-    const size_t bytes_sample = (size_t) sample_nb * QK_NVFP4 * sizeof(float);
-    cudaError_t err = cudaMalloc(&d_src, bytes_src);
-    if (err != cudaSuccess) {
-        nvfp4_cuda_log_failure("sample cache cudaMalloc(src)", err);
-        cudaGetLastError();
-        cleanup();
-        return false;
+    const int64_t n_sample = sample_nb * QK_NVFP4;
+    const size_t bytes_sample = (size_t) n_sample * sizeof(float);
+    const bool need_tune_x = std::isfinite(tune_x_mul) && tune_x_mul > 0.0f && fabsf(tune_x_mul - 1.0f) > 1e-12f;
+
+    auto & stage = g_nvfp4_cuda_sample_stage;
+    stage.x.resize((size_t) n_sample);
+    if (need_tune_x) {
+        stage.tune_x.resize((size_t) n_sample);
     }
-    err = cudaMalloc((void **) &handle->d_x, bytes_sample);
+    if (qw != nullptr) {
+        stage.qw.resize((size_t) n_sample);
+    }
+
+    for (int64_t is = 0; is < sample_nb; ++is) {
+        const int64_t src_block =
+            nvfp4_selector_sample_block_index(is, sample_nb, nb_total, row_blocks, sample_phase);
+        const int64_t src_base = src_block * QK_NVFP4;
+        const int64_t dst_base = is * QK_NVFP4;
+        const int64_t block_in_row = row_blocks > 0 ? src_block % row_blocks : 0;
+        for (int lane = 0; lane < QK_NVFP4; ++lane) {
+            const float v = nvfp4_host_load_sample_src(x, x_type, src_base + lane);
+            stage.x[(size_t) (dst_base + lane)] = v;
+            if (need_tune_x) {
+                stage.tune_x[(size_t) (dst_base + lane)] = v * tune_x_mul;
+            }
+            if (qw != nullptr) {
+                stage.qw[(size_t) (dst_base + lane)] = qw[block_in_row * QK_NVFP4 + lane];
+            }
+        }
+    }
+
+    cudaError_t err = cudaMalloc((void **) &handle->d_x, bytes_sample);
     if (err != cudaSuccess) {
         nvfp4_cuda_log_failure("sample cache cudaMalloc(x)", err);
         cudaGetLastError();
         cleanup();
         return false;
     }
-    const bool need_tune_x = std::isfinite(tune_x_mul) && tune_x_mul > 0.0f && fabsf(tune_x_mul - 1.0f) > 1e-12f;
     if (need_tune_x) {
         err = cudaMalloc((void **) &handle->d_tune_x, bytes_sample);
         if (err != cudaSuccess) {
@@ -4323,13 +4431,6 @@ extern "C" bool ggml_cuda_nvfp4_sample_cache_create(
         }
     }
     if (qw != nullptr) {
-        err = cudaMalloc((void **) &d_qw_row, (size_t) n_per_row * sizeof(float));
-        if (err != cudaSuccess) {
-            nvfp4_cuda_log_failure("sample cache cudaMalloc(qw row)", err);
-            cudaGetLastError();
-            cleanup();
-            return false;
-        }
         err = cudaMalloc((void **) &handle->d_qw, bytes_sample);
         if (err != cudaSuccess) {
             nvfp4_cuda_log_failure("sample cache cudaMalloc(qw)", err);
@@ -4339,15 +4440,24 @@ extern "C" bool ggml_cuda_nvfp4_sample_cache_create(
         }
     }
 
-    err = cudaMemcpyAsync(d_src, x, bytes_src, cudaMemcpyHostToDevice, st);
+    err = cudaMemcpyAsync(handle->d_x, stage.x.data(), bytes_sample, cudaMemcpyHostToDevice, st);
     if (err != cudaSuccess) {
-        nvfp4_cuda_log_failure("sample cache H2D(src)", err);
+        nvfp4_cuda_log_failure("sample cache H2D(x)", err);
         cudaGetLastError();
         cleanup();
         return false;
     }
+    if (need_tune_x) {
+        err = cudaMemcpyAsync(handle->d_tune_x, stage.tune_x.data(), bytes_sample, cudaMemcpyHostToDevice, st);
+        if (err != cudaSuccess) {
+            nvfp4_cuda_log_failure("sample cache H2D(tune x)", err);
+            cudaGetLastError();
+            cleanup();
+            return false;
+        }
+    }
     if (qw != nullptr) {
-        err = cudaMemcpyAsync(d_qw_row, qw, (size_t) n_per_row * sizeof(float), cudaMemcpyHostToDevice, st);
+        err = cudaMemcpyAsync(handle->d_qw, stage.qw.data(), bytes_sample, cudaMemcpyHostToDevice, st);
         if (err != cudaSuccess) {
             nvfp4_cuda_log_failure("sample cache H2D(qw)", err);
             cudaGetLastError();
@@ -4356,33 +4466,17 @@ extern "C" bool ggml_cuda_nvfp4_sample_cache_create(
         }
     }
 
-    ggml_cuda_nvfp4_selector_sample_gather_kernel<<<(unsigned int) sample_nb, QK_NVFP4, 0, st>>>(
-        d_src, x_type, d_qw_row, n_per_row, nb_total, row_blocks, sample_nb, sample_phase,
-        need_tune_x ? tune_x_mul : 1.0f,
-        handle->d_x, need_tune_x ? handle->d_tune_x : nullptr, handle->d_qw);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        nvfp4_cuda_log_failure("sample cache kernel(gather)", err);
-        cudaGetLastError();
-        cleanup();
-        return false;
-    }
+    // The staging vectors are reused by the next call on this thread, so the
+    // copies must land before returning.
     err = cudaStreamSynchronize(st);
     if (err != cudaSuccess) {
-        nvfp4_cuda_log_failure("sample cache sync(gather)", err);
+        nvfp4_cuda_log_failure("sample cache sync(H2D)", err);
         cudaGetLastError();
         cleanup();
         return false;
     }
 
-    cudaFree(d_src);
-    d_src = nullptr;
-    if (d_qw_row != nullptr) {
-        cudaFree(d_qw_row);
-        d_qw_row = nullptr;
-    }
-
-    handle->n = sample_nb * QK_NVFP4;
+    handle->n = n_sample;
     *cache = handle;
     *x_device = handle->d_x;
     *tune_x_device = need_tune_x ? handle->d_tune_x : handle->d_x;
@@ -4427,8 +4521,8 @@ static bool nvfp4_cuda_eval_requests_parallel(
         out_ok->assign((size_t) n_requests, 0);
     }
 
-    constexpr int request_batch_cap = 4;
-    const int workers = nvfp4_cuda_autotune_worker_count(n_requests);
+    constexpr int request_batch_cap = 32;
+    const int workers = n_requests <= request_batch_cap ? 1 : nvfp4_cuda_autotune_worker_count(n_requests);
     const int request_batch_size = std::max(1, std::min(request_batch_cap, (n_requests + workers - 1) / workers));
     const bool sample_x_device = ggml_cuda_nvfp4_device_pointer(sample_x);
     const bool sample_qw_device = sample_qw != nullptr && ggml_cuda_nvfp4_device_pointer(sample_qw);
@@ -4437,6 +4531,11 @@ static bool nvfp4_cuda_eval_requests_parallel(
 
     auto eval_worker = [&](bool private_stream) {
         auto & tls = g_nvfp4_cuda_autotune_tls;
+        // the sample cache below is valid within one call only: a later call can pass a different
+        // sample at the same host address
+        tls.loaded_x = nullptr;
+        tls.loaded_qw = nullptr;
+        tls.loaded_nb = 0;
         const size_t bytes_x = (size_t) sample_nb * QK_NVFP4 * sizeof(float);
         const size_t bytes_qw = sample_qw ? ((size_t) sample_nb * QK_NVFP4 * sizeof(float)) : 0;
         const int max_batch = std::min(request_batch_size, n_requests);
@@ -4586,14 +4685,8 @@ static bool nvfp4_cuda_eval_requests_parallel(
     if (workers <= 1) {
         eval_worker(false);
     } else {
-        std::vector<std::thread> worker_threads;
-        worker_threads.reserve((size_t) workers);
-        for (int wi = 0; wi < workers; ++wi) {
-            worker_threads.emplace_back(eval_worker, true);
-        }
-        for (auto & th : worker_threads) {
-            th.join();
-        }
+        const std::function<void()> job = [&]() { eval_worker(true); };
+        g_nvfp4_cuda_eval_pool.run(workers, job);
     }
 
     return !cuda_failed.load(std::memory_order_acquire);
@@ -4612,7 +4705,7 @@ static __global__ void ggml_cuda_nvfp4_tune_eval_blocks(
         const block_nvfp4 * __restrict__ y,
         const float * __restrict__ x_scales,
         int64_t nb,
-        nvfp4_cuda_tune_eval_accum * __restrict__ out,
+        double * __restrict__ partials,
         double * __restrict__ rel_obj) {
     constexpr int THREADS = QK_NVFP4;
     __shared__ double s_obj[THREADS];
@@ -4670,10 +4763,12 @@ static __global__ void ggml_cuda_nvfp4_tune_eval_blocks(
         constexpr double eps = 1e-30;
         const double rel = s_obj[0] / fmax(s_x2[0], eps);
         rel_obj[ib] = rel;
-        atomicAdd(&out->sum_obj, s_obj[0]);
-        atomicAdd(&out->sum_x2, s_x2[0]);
-        atomicAdd(&out->sum_abs_err, s_abs_err[0]);
-        atomicAdd(&out->sum_abs_x, s_abs_x[0]);
+        // summed per candidate in a fixed order by ggml_cuda_nvfp4_tune_eval_reduce (atomics made the sums,
+        // and through them the autotune's choice between equal candidates, vary from run to run)
+        partials[ib * 4 + 0] = s_obj[0];
+        partials[ib * 4 + 1] = s_x2[0];
+        partials[ib * 4 + 2] = s_abs_err[0];
+        partials[ib * 4 + 3] = s_abs_x[0];
     }
 }
 
@@ -4684,7 +4779,7 @@ static __global__ void ggml_cuda_nvfp4_tune_eval_blocks_batched(
         const float * __restrict__ x_scales,
         int64_t nb,
         int n_batch,
-        nvfp4_cuda_tune_eval_accum * __restrict__ out,
+        double * __restrict__ partials,
         double * __restrict__ rel_obj) {
     constexpr int THREADS = QK_NVFP4;
     __shared__ double s_obj[THREADS];
@@ -4743,10 +4838,52 @@ static __global__ void ggml_cuda_nvfp4_tune_eval_blocks_batched(
         constexpr double eps = 1e-30;
         const double rel = s_obj[0] / fmax(s_x2[0], eps);
         rel_obj[(size_t) cand * (size_t) nb + (size_t) ib] = rel;
-        atomicAdd(&out[cand].sum_obj, s_obj[0]);
-        atomicAdd(&out[cand].sum_x2, s_x2[0]);
-        atomicAdd(&out[cand].sum_abs_err, s_abs_err[0]);
-        atomicAdd(&out[cand].sum_abs_x, s_abs_x[0]);
+        double * p = partials + ((size_t) cand * (size_t) nb + (size_t) ib) * 4;
+        p[0] = s_obj[0];
+        p[1] = s_x2[0];
+        p[2] = s_abs_err[0];
+        p[3] = s_abs_x[0];
+    }
+}
+
+// Per-candidate sums of the block partials in a fixed order: thread t adds blocks t, t+256, ... in turn,
+// then a fixed tree. The result does not depend on block scheduling.
+static __global__ void ggml_cuda_nvfp4_tune_eval_reduce(
+        const double * __restrict__ partials,
+        int64_t nb,
+        int n_batch,
+        nvfp4_cuda_tune_eval_accum * __restrict__ out) {
+    constexpr int THREADS = 256;
+    __shared__ double s[4][THREADS];
+    const int cand = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    if (cand >= n_batch) {
+        return;
+    }
+    double acc[4] = { 0.0, 0.0, 0.0, 0.0 };
+    const double * p = partials + (size_t) cand * (size_t) nb * 4;
+    for (int64_t ib = tid; ib < nb; ib += THREADS) {
+        for (int k = 0; k < 4; ++k) {
+            acc[k] += p[ib * 4 + k];
+        }
+    }
+    for (int k = 0; k < 4; ++k) {
+        s[k][tid] = acc[k];
+    }
+    __syncthreads();
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            for (int k = 0; k < 4; ++k) {
+                s[k][tid] += s[k][tid + stride];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out[cand].sum_obj = s[0][0];
+        out[cand].sum_x2 = s[1][0];
+        out[cand].sum_abs_err = s[2][0];
+        out[cand].sum_abs_x = s[3][0];
     }
 }
 
@@ -4861,7 +4998,8 @@ static bool nvfp4_cuda_eval_stats_device_batch(
     const size_t bytes_eval = (size_t) n_batch * sizeof(nvfp4_cuda_tune_eval_accum);
     if (!ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_rel_obj_buf, &tls.d_rel_obj_cap, bytes_rel, "autotune cudaMalloc(rel)") ||
         !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_rel_obj_sorted_buf, &tls.d_rel_obj_sorted_cap, bytes_rel, "autotune cudaMalloc(rel sorted)") ||
-        !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_tune_eval_buf, &tls.d_tune_eval_cap, bytes_eval, "autotune cudaMalloc(eval stats)")) {
+        !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_tune_eval_buf, &tls.d_tune_eval_cap, bytes_eval, "autotune cudaMalloc(eval stats)") ||
+        !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_tune_partial_buf, &tls.d_tune_partial_cap, 4 * bytes_rel, "autotune cudaMalloc(eval partials)")) {
         return false;
     }
 
@@ -4879,42 +5017,80 @@ static bool nvfp4_cuda_eval_stats_device_batch(
 
     if (n_batch == 1) {
         ggml_cuda_nvfp4_tune_eval_blocks<<<(unsigned int) sample_nb, QK_NVFP4, 0, stream>>>(
-            d_x, d_qw, d_y, d_x_scales, sample_nb, tls.d_tune_eval_buf, tls.d_rel_obj_buf);
+            d_x, d_qw, d_y, d_x_scales, sample_nb, tls.d_tune_partial_buf, tls.d_rel_obj_buf);
     } else {
         const dim3 eval_grid((unsigned int) sample_nb, (unsigned int) n_batch, 1);
         ggml_cuda_nvfp4_tune_eval_blocks_batched<<<eval_grid, QK_NVFP4, 0, stream>>>(
-            d_x, d_qw, d_y, d_x_scales, sample_nb, n_batch, tls.d_tune_eval_buf, tls.d_rel_obj_buf);
+            d_x, d_qw, d_y, d_x_scales, sample_nb, n_batch, tls.d_tune_partial_buf, tls.d_rel_obj_buf);
     }
+    ggml_cuda_nvfp4_tune_eval_reduce<<<(unsigned int) n_batch, 256, 0, stream>>>(
+        tls.d_tune_partial_buf, sample_nb, n_batch, tls.d_tune_eval_buf);
     err = cudaGetLastError();
     if (err != cudaSuccess) {
         return fail_eval_stream("autotune kernel(eval blocks)", err);
     }
 
-    size_t sort_temp_bytes = 0;
-    err = cub::DeviceRadixSort::SortKeys(
-        nullptr, sort_temp_bytes,
-        tls.d_rel_obj_buf, tls.d_rel_obj_sorted_buf,
-        (int) sample_nb,
-        0, (int) (8 * sizeof(double)),
-        stream);
-    if (err != cudaSuccess) {
-        return fail_eval_stream("autotune sort query", err);
-    }
-    if (!ggml_cuda_nvfp4_ensure_buf(&tls.d_sort_temp_buf, &tls.d_sort_temp_cap, sort_temp_bytes, "autotune cudaMalloc(sort temp)")) {
-        return false;
-    }
-
-    for (int bi = 0; bi < n_batch; ++bi) {
-        double * rel = tls.d_rel_obj_buf + (size_t) bi * (size_t) sample_nb;
-        double * rel_sorted = tls.d_rel_obj_sorted_buf + (size_t) bi * (size_t) sample_nb;
+    std::vector<int> h_offsets;
+    if (n_batch == 1) {
+        size_t sort_temp_bytes = 0;
+        err = cub::DeviceRadixSort::SortKeys(
+            nullptr, sort_temp_bytes,
+            tls.d_rel_obj_buf, tls.d_rel_obj_sorted_buf,
+            (int) sample_nb,
+            0, (int) (8 * sizeof(double)),
+            stream);
+        if (err != cudaSuccess) {
+            return fail_eval_stream("autotune sort query", err);
+        }
+        if (!ggml_cuda_nvfp4_ensure_buf(&tls.d_sort_temp_buf, &tls.d_sort_temp_cap, sort_temp_bytes, "autotune cudaMalloc(sort temp)")) {
+            return false;
+        }
         err = cub::DeviceRadixSort::SortKeys(
             tls.d_sort_temp_buf, sort_temp_bytes,
-            rel, rel_sorted,
+            tls.d_rel_obj_buf, tls.d_rel_obj_sorted_buf,
             (int) sample_nb,
             0, (int) (8 * sizeof(double)),
             stream);
         if (err != cudaSuccess) {
             return fail_eval_stream("autotune sort rel", err);
+        }
+    } else {
+        const size_t bytes_offsets = (size_t) (n_batch + 1) * sizeof(int);
+        if (!ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_sort_offsets_buf, &tls.d_sort_offsets_cap, bytes_offsets, "autotune cudaMalloc(sort offsets)")) {
+            return false;
+        }
+        h_offsets.resize((size_t) n_batch + 1);
+        for (int bi = 0; bi <= n_batch; ++bi) {
+            h_offsets[(size_t) bi] = bi * (int) sample_nb;
+        }
+        err = cudaMemcpyAsync(tls.d_sort_offsets_buf, h_offsets.data(), bytes_offsets, cudaMemcpyHostToDevice, stream);
+        if (err != cudaSuccess) {
+            return fail_eval_stream("autotune H2D(sort offsets)", err);
+        }
+        const int total_items = n_batch * (int) sample_nb;
+        size_t sort_temp_bytes = 0;
+        err = cub::DeviceSegmentedRadixSort::SortKeys(
+            nullptr, sort_temp_bytes,
+            tls.d_rel_obj_buf, tls.d_rel_obj_sorted_buf,
+            total_items, n_batch,
+            tls.d_sort_offsets_buf, tls.d_sort_offsets_buf + 1,
+            0, (int) (8 * sizeof(double)),
+            stream);
+        if (err != cudaSuccess) {
+            return fail_eval_stream("autotune seg sort query", err);
+        }
+        if (!ggml_cuda_nvfp4_ensure_buf(&tls.d_sort_temp_buf, &tls.d_sort_temp_cap, sort_temp_bytes, "autotune cudaMalloc(seg sort temp)")) {
+            return false;
+        }
+        err = cub::DeviceSegmentedRadixSort::SortKeys(
+            tls.d_sort_temp_buf, sort_temp_bytes,
+            tls.d_rel_obj_buf, tls.d_rel_obj_sorted_buf,
+            total_items, n_batch,
+            tls.d_sort_offsets_buf, tls.d_sort_offsets_buf + 1,
+            0, (int) (8 * sizeof(double)),
+            stream);
+        if (err != cudaSuccess) {
+            return fail_eval_stream("autotune seg sort rel", err);
         }
     }
 
@@ -5010,6 +5186,7 @@ static __global__ void ggml_cuda_nvfp4_eval_quantized(
     }
 }
 
+#if 0
 static __device__ __forceinline__ uint32_t nvfp4_cuda_pack8_device(const uint8_t * p, int shift) {
     return
         (((uint32_t)((p[0] >> shift) & 0x0F)) <<  0) |
@@ -5083,6 +5260,7 @@ static __global__ void ggml_cuda_nvfp4_repack_one_plane_kernel(
         tile.scales_u32[scale_lane + 2] = d;
     }
 }
+#endif
 
 struct nvfp4_cuda_kld_row_result {
     double nll;
@@ -5403,6 +5581,8 @@ extern "C" bool ggml_cuda_nvfp4_autotune_ex(
     const float * qw_coarse = nullptr;
     const float * qw_refine = nullptr;
     bool have_device_samples = false;
+    const float * x_host_src = x;
+    const float * qw_host_src = qw;
     if (input_device && (qw == nullptr || qw_device)) {
         auto & tls = g_nvfp4_cuda_autotune_tls;
         have_device_samples =
@@ -5410,8 +5590,6 @@ extern "C" bool ggml_cuda_nvfp4_autotune_ex(
             nvfp4_cuda_prepare_device_block_sample(tls, x, qw, nb_total, refine_nb, 0, true, &x_refine, &qw_refine, st);
     }
     if (!have_device_samples) {
-        const float * x_host_src = x;
-        const float * qw_host_src = qw;
         if (input_device &&
                 !nvfp4_cuda_copy_float_blocks_to_host(x, nb_total, x_device_host, &x_host_src,
                     "autotune D2H(device x fallback)", st)) {
@@ -5439,15 +5617,17 @@ extern "C" bool ggml_cuda_nvfp4_autotune_ex(
     if (enable_rsf_scale_tune) {
         nvfp4_cuda_runtime_cfg rsf_cfg{};
         nvfp4_cuda_resolve_cfg(rsf_cfg, NVFP4_A0, NVFP4_B0, cfg_hint);
-        std::vector<float> rsf_x_storage;
-        std::vector<float> rsf_qw_storage;
-        const float * rsf_x = nullptr;
-        const float * rsf_qw = nullptr;
-        if (nvfp4_host_copy_sample_for_rsf(x_coarse, input_device, coarse_nb, rsf_x_storage, &rsf_x,
-                "autotune RSF D2H(x)", st) &&
-            nvfp4_host_copy_sample_for_rsf(qw_coarse, qw_coarse != nullptr && qw_device, coarse_nb, rsf_qw_storage, &rsf_qw,
-                "autotune RSF D2H(qw)", st)) {
-            rsf_scale_mul_candidates = nvfp4_host_collect_rsf_scale_muls(rsf_x, rsf_qw, coarse_nb, rsf_cfg);
+        if (!nvfp4_cuda_collect_rsf_scale_muls(x_coarse, qw_coarse, coarse_nb, rsf_cfg, rsf_scale_mul_candidates, st)) {
+            std::vector<float> rsf_x_storage;
+            std::vector<float> rsf_qw_storage;
+            const float * rsf_x = nullptr;
+            const float * rsf_qw = nullptr;
+            if (nvfp4_host_copy_sample_for_rsf(x_coarse, input_device, coarse_nb, rsf_x_storage, &rsf_x,
+                    "autotune RSF D2H(x)", st) &&
+                nvfp4_host_copy_sample_for_rsf(qw_coarse, qw_coarse != nullptr && qw_device, coarse_nb, rsf_qw_storage, &rsf_qw,
+                    "autotune RSF D2H(qw)", st)) {
+                rsf_scale_mul_candidates = nvfp4_host_collect_rsf_scale_muls(rsf_x, rsf_qw, coarse_nb, rsf_cfg);
+            }
         }
     }
 
@@ -5652,10 +5832,11 @@ extern "C" bool ggml_cuda_nvfp4_autotune_ex(
             }
         }
 
-        std::sort(top_scales.begin(), top_scales.end(), [](const ranked_scale & a, const ranked_scale & b) {
+        // stable: equal scores keep the request order
+        std::stable_sort(top_scales.begin(), top_scales.end(), [](const ranked_scale & a, const ranked_scale & b) {
             return a.rank_score < b.rank_score;
         });
-        std::sort(top_ab.begin(), top_ab.end(), [](const ranked_ab & a, const ranked_ab & b) {
+        std::stable_sort(top_ab.begin(), top_ab.end(), [](const ranked_ab & a, const ranked_ab & b) {
             return a.rank_score < b.rank_score;
         });
         const int joint_top_scales = nvfp4_cuda_rsf_joint_top_scales(rsf_depth);
@@ -5719,46 +5900,173 @@ extern "C" bool ggml_cuda_nvfp4_autotune_ex(
         nvfp4_tune_eval_stats best_refine{};
         double best_refine_score = DBL_MAX;
 
-        std::vector<nvfp4_cuda_eval_request> refine_requests;
-        refine_requests.reserve(top_candidates.size());
-        for (const coarse_candidate & cand : top_candidates) {
-            refine_requests.push_back(make_ab_request(cand.a, cand.b, cand.scale_mul));
+        // Successive halving. Scoring every coarse survivor against the full
+        // refine sample dominates the search, and by this point most survivors
+        // are already out of contention. Each rung scores the field on a sample
+        // of growing size, keeps the leaders, and moves on; only the last rung,
+        // with a small field, pays for the whole sample.
+        //
+        // Scores are only ever compared within one rung, never across rungs,
+        // and the returned result always comes from the full-sample rung.
+        auto is_base_candidate = [](const coarse_candidate & cand) {
+            return cand.a == NVFP4_A0 &&
+                   cand.b == NVFP4_B0 &&
+                   std::fabs(cand.scale_mul - 1.0f) <= 1e-12f;
+        };
+
+        const std::vector<nvfp4_refine_rung> rungs = nvfp4_refine_rung_plan(
+            nvfp4_refine_params_for_depth(rsf_depth), (int) top_candidates.size(), coarse_nb, refine_nb);
+
+        // Each rung smaller than the full sample gathers its own. The linear
+        // sampler is an even stride over the whole tensor, so a prefix of the
+        // full refine sample would be the tensor's leading rows rather than a
+        // subsample of it, and early rungs would rank candidates on a biased
+        // slice. A fresh gather of rung_nb blocks is spread the same way the
+        // full one is. The device path reuses the coarse slot, which nothing
+        // reads after this point; the full sample stays in its own slot because
+        // the policy sweep below still needs it.
+        std::vector<float> x_rung_sample;
+        std::vector<float> qw_rung_sample;
+        auto prepare_rung_sample = [&](int64_t rung_nb, const float ** x_out, const float ** qw_out) -> bool {
+            if (rung_nb >= refine_nb) {
+                *x_out = x_refine;
+                *qw_out = qw_refine;
+                return true;
+            }
+            if (have_device_samples) {
+                return nvfp4_cuda_prepare_device_block_sample(
+                    g_nvfp4_cuda_autotune_tls, x, qw, nb_total, rung_nb, 0, false, x_out, qw_out, st);
+            }
+            nvfp4_host_prepare_block_sample(x_host_src, nb_total, rung_nb, x_rung_sample, x_out);
+            *qw_out = nullptr;
+            if (qw != nullptr) {
+                nvfp4_host_prepare_block_sample(qw_host_src, nb_total, rung_nb, qw_rung_sample, qw_out);
+            }
+            return true;
+        };
+
+        std::vector<size_t> alive(top_candidates.size());
+        for (size_t i = 0; i < alive.size(); ++i) {
+            alive[i] = i;
         }
 
-        std::vector<nvfp4_tune_eval_stats> refine_results;
-        std::vector<uint8_t> refine_ok;
-        if (!refine_requests.empty() &&
-            nvfp4_cuda_eval_requests_parallel(x_refine, qw_refine, refine_nb,
-                refine_requests.data(), (int) refine_requests.size(), refine_results, &refine_ok, st)) {
-            for (size_t ri = 0; ri < refine_requests.size(); ++ri) {
-                if (refine_ok[ri] == 0) {
-                    continue;
-                }
-                const nvfp4_tune_eval_stats & refine_stats = refine_results[ri];
-                if (refine_requests[ri].a == NVFP4_A0 &&
-                    refine_requests[ri].b == NVFP4_B0 &&
-                    std::fabs(refine_requests[ri].scale_mul - 1.0f) <= 1e-12f) {
-                    base_refine = refine_stats;
-                    base_refine_ready = true;
-                }
-                if (!base_refine_ready) {
-                    base_refine = refine_stats;
-                    base_refine_ready = true;
-                }
+        std::vector<nvfp4_cuda_eval_request> rung_requests;
+        std::vector<nvfp4_tune_eval_stats> rung_results;
+        std::vector<uint8_t> rung_ok;
+        std::vector<std::pair<double, size_t>> rung_ranked;
 
-                const double score =
-                    nvfp4_host_robust_score(refine_stats, base_refine) +
-                    nvfp4_host_scale_mul_prior(refine_requests[ri].scale_mul, rsf_depth);
-                if (score < best_refine_score ||
-                    (std::fabs(score - best_refine_score) <= 1e-12 * std::max(1.0, std::max(std::fabs(score), std::fabs(best_refine_score))) &&
-                     nvfp4_host_eval_better(refine_stats, best_refine))) {
-                    best_refine_score = score;
-                    best_refine = refine_stats;
-                    best_a_now = refine_requests[ri].a;
-                    best_b_now = refine_requests[ri].b;
-                    best_scale_mul_now = refine_requests[ri].scale_mul;
+        for (size_t rung_index = 0; rung_index < rungs.size() && !alive.empty(); ++rung_index) {
+            const int64_t rung_nb = rungs[rung_index].sample_nb;
+            const bool final_rung = rung_index + 1 == rungs.size();
+
+            rung_requests.clear();
+            rung_requests.reserve(alive.size());
+            for (size_t ci : alive) {
+                const coarse_candidate & cand = top_candidates[ci];
+                rung_requests.push_back(make_ab_request(cand.a, cand.b, cand.scale_mul));
+            }
+
+            const float * x_rung = nullptr;
+            const float * qw_rung = nullptr;
+            if (!prepare_rung_sample(rung_nb, &x_rung, &qw_rung) ||
+                !nvfp4_cuda_eval_requests_parallel(x_rung, qw_rung, rung_nb,
+                    rung_requests.data(), (int) rung_requests.size(), rung_results, &rung_ok, st)) {
+                break;
+            }
+
+            // The reference stats for the relative score have to come from this
+            // rung: they are only comparable at a fixed sample size.
+            nvfp4_tune_eval_stats rung_base{};
+            bool rung_base_ready = false;
+            for (size_t ri = 0; ri < rung_requests.size(); ++ri) {
+                if (rung_ok[ri] != 0 && is_base_candidate(top_candidates[alive[ri]])) {
+                    rung_base = rung_results[ri];
+                    rung_base_ready = true;
+                    break;
                 }
             }
+            if (!rung_base_ready) {
+                for (size_t ri = 0; ri < rung_requests.size(); ++ri) {
+                    if (rung_ok[ri] != 0) {
+                        rung_base = rung_results[ri];
+                        rung_base_ready = true;
+                        break;
+                    }
+                }
+            }
+            if (!rung_base_ready) {
+                break;
+            }
+
+            rung_ranked.clear();
+            rung_ranked.reserve(alive.size());
+            for (size_t ri = 0; ri < rung_requests.size(); ++ri) {
+                if (rung_ok[ri] == 0) {
+                    continue;
+                }
+                const double score =
+                    nvfp4_host_robust_score(rung_results[ri], rung_base) +
+                    nvfp4_host_scale_mul_prior(rung_requests[ri].scale_mul, rsf_depth);
+                rung_ranked.push_back({ score, ri });
+
+                if (!final_rung) {
+                    continue;
+                }
+                if (score < best_refine_score ||
+                    (std::fabs(score - best_refine_score) <= 1e-12 * std::max(1.0, std::max(std::fabs(score), std::fabs(best_refine_score))) &&
+                     nvfp4_host_eval_better(rung_results[ri], best_refine))) {
+                    best_refine_score = score;
+                    best_refine = rung_results[ri];
+                    best_a_now = rung_requests[ri].a;
+                    best_b_now = rung_requests[ri].b;
+                    best_scale_mul_now = rung_requests[ri].scale_mul;
+                }
+            }
+
+            if (final_rung) {
+                base_refine = rung_base;
+                base_refine_ready = true;
+                if (trace) {
+                    fprintf(stderr,
+                        "NVFP4_TUNE (CUDA RSF refine) rungs=%d final_candidates=%d final_nb=%lld of %lld\n",
+                        (int) rungs.size(),
+                        (int) alive.size(),
+                        (long long) rung_nb,
+                        (long long) refine_nb);
+                }
+                break;
+            }
+
+            if (rung_ranked.empty()) {
+                break;
+            }
+
+            // equal scores keep the request order, so the cut is the same on every run
+            std::sort(rung_ranked.begin(), rung_ranked.end(),
+                [](const std::pair<double, size_t> & a, const std::pair<double, size_t> & b) {
+                    return a.first < b.first || (a.first == b.first && a.second < b.second);
+                });
+
+            const size_t keep = std::min<size_t>((size_t) rungs[rung_index + 1].n_alive, rung_ranked.size());
+            std::vector<size_t> next_alive;
+            next_alive.reserve(keep + 1);
+            for (size_t k = 0; k < keep; ++k) {
+                next_alive.push_back(alive[rung_ranked[k].second]);
+            }
+            // The base candidate defines the reference for every later rung's
+            // relative score, so it has to survive even when it ranks poorly.
+            const bool base_kept = std::any_of(next_alive.begin(), next_alive.end(),
+                [&](size_t ci) { return is_base_candidate(top_candidates[ci]); });
+            if (!base_kept) {
+                for (size_t ci : alive) {
+                    if (is_base_candidate(top_candidates[ci])) {
+                        next_alive.push_back(ci);
+                        break;
+                    }
+                }
+            }
+
+            alive.swap(next_alive);
         }
 
         if (base_refine_ready && std::isfinite(best_refine.obj_norm)) {
@@ -6324,18 +6632,11 @@ static bool ggml_cuda_nvfp4_quantize_impl(
             return false;
         }
 
-        // The tensor is already loaded in the active CUDA layout. Preserve
-        // its header scale/pointer state and only replace the packed tiles.
-        const int64_t blocks_per_plane =
-            ggml_cuda_bw_div_up(nrow, 16) * ggml_cuda_nvfp4_blocks_per_row(n_per_row);
-        block_nvfp4_blackwell * dst_tiles =
-            reinterpret_cast<block_nvfp4_blackwell *>((char *) tensor_data + sizeof(block_nvfp4_blackwell_tensor)) +
-            (size_t) plane_index * (size_t) blocks_per_plane;
-        ggml_cuda_nvfp4_repack_one_plane_kernel<<<(unsigned int) blocks_per_plane, 256, 0, st>>>(
-            reinterpret_cast<const uint8_t *>(tls.d_y_buf), dst_tiles, n_per_row, nrow);
-        err = cudaGetLastError();
+        // Canonical row-major block_nvfp4 storage (no Blackwell tile repacking).
+        char * dst_plane = reinterpret_cast<char *>(tensor_data) + (size_t) plane_index * bytes_y;
+        err = cudaMemcpyAsync(dst_plane, tls.d_y_buf, bytes_y, cudaMemcpyDeviceToDevice, st);
         if (err != cudaSuccess) {
-            return fail_quant_stream("kernel(nvfp4 direct repack)", err);
+            return fail_quant_stream("D2D(nvfp4 canonical)", err);
         }
     } else {
         err = cudaMemcpyAsync(vy, tls.d_y_buf, bytes_y, cudaMemcpyDeviceToHost, st);
@@ -6746,28 +7047,14 @@ extern "C" bool ggml_cuda_nvfp4_tensor_set_header_scales_impl(
         float weight_scale,
         float input_scale,
         cudaStream_t stream) {
-    void * tensor_data = nullptr;
-    if (tensor == nullptr || tensor->type != GGML_TYPE_NVFP4 ||
-            !ggml_cuda_nvfp4_tensor_active_data(tensor, &tensor_data, nullptr)) {
+    GGML_UNUSED(weight_scale);
+    GGML_UNUSED(input_scale);
+    GGML_UNUSED(stream);
+    if (tensor == nullptr || tensor->type != GGML_TYPE_NVFP4) {
         return false;
     }
-
-    const float scales[2] = {
-        (isfinite(weight_scale) && weight_scale > 0.0f) ? weight_scale : 1.0f,
-        (isfinite(input_scale)  && input_scale  > 0.0f) ? input_scale  : 1.0f,
-    };
-
-    cudaStream_t st = stream ? stream : 0;
-    cudaError_t err = cudaMemcpyAsync(tensor_data, scales, sizeof(scales), cudaMemcpyHostToDevice, st);
-    if (err != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    err = cudaStreamSynchronize(st);
-    if (err != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
+    // Canonical NVFP4 stores weight/input scales in separate .scale / .input_scale tensors,
+    // which quantize.cpp already copies directly into b.target_scale / b.target_input_scale.
     return true;
 }
 
@@ -7087,4 +7374,70 @@ extern "C" bool ggml_cuda_mxfp6_e2m3_quantize_eval_to_tensor(
     return ggml_cuda_mxfp6_e2m3_quantize_eval_impl(
         x, x_bf16, x_scale, nullptr, tensor, plane_index, nrow, n_per_row, qw,
         header_weight_scale, header_input_scale, eval, stream);
+}
+
+extern "C" bool ggml_cuda_mxfp6_e2m3_tensor_scale_search(
+        const float * sample_x,
+        const float * sample_qw,
+        int64_t sample_nb,
+        const float * candidates,
+        int n_candidates,
+        double * out_sse,
+        cudaStream_t stream) {
+    if (sample_x == nullptr || candidates == nullptr || out_sse == nullptr || sample_nb <= 0 || n_candidates <= 0) {
+        return false;
+    }
+
+    cudaStream_t st = stream ? stream : nvfp4_cuda_worker_stream(0, false);
+    auto & tls = g_mxfp6_e2m3_cuda_quant_tls;
+    const size_t bytes_x = (size_t) sample_nb * QK_MXFP6_E2M3 * sizeof(float);
+    const size_t bytes_qw = sample_qw != nullptr ? bytes_x : 0;
+    const size_t bytes_cand = (size_t) n_candidates * sizeof(float);
+    const size_t bytes_out = (size_t) n_candidates * sizeof(double);
+
+    if (!ggml_cuda_nvfp4_ensure_buf(&tls.d_x_buf, &tls.d_x_cap, bytes_x, "MXFP6 tscale cudaMalloc(x)") ||
+        (bytes_qw != 0 && !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_qw_buf, &tls.d_qw_cap, bytes_qw, "MXFP6 tscale cudaMalloc(qw)")) ||
+        !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_tscale_cand_buf, &tls.d_tscale_cand_cap, bytes_cand, "MXFP6 tscale cudaMalloc(cand)") ||
+        !ggml_cuda_nvfp4_ensure_buf((void **) &tls.d_tscale_out_buf, &tls.d_tscale_out_cap, bytes_out, "MXFP6 tscale cudaMalloc(out)")) {
+        return false;
+    }
+
+    cudaError_t err = cudaMemcpyAsync(tls.d_x_buf, sample_x, bytes_x, cudaMemcpyHostToDevice, st);
+    if (err == cudaSuccess && bytes_qw != 0) {
+        err = cudaMemcpyAsync(tls.d_qw_buf, sample_qw, bytes_qw, cudaMemcpyHostToDevice, st);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(tls.d_tscale_cand_buf, candidates, bytes_cand, cudaMemcpyHostToDevice, st);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemsetAsync(tls.d_tscale_out_buf, 0, bytes_out, st);
+    }
+    if (err != cudaSuccess) {
+        nvfp4_cuda_log_failure("MXFP6 tscale H2D", err);
+        cudaGetLastError();
+        return false;
+    }
+
+    const dim3 grid((unsigned int) sample_nb, (unsigned int) n_candidates, 1);
+    ggml_cuda_mxfp6_e2m3_tensor_scale_search_kernel<<<grid, QK_MXFP6_E2M3, 0, st>>>(
+        (const float *) tls.d_x_buf,
+        sample_qw != nullptr ? tls.d_qw_buf : nullptr,
+        sample_nb,
+        tls.d_tscale_cand_buf,
+        n_candidates,
+        tls.d_tscale_out_buf);
+    err = cudaGetLastError();
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(out_sse, tls.d_tscale_out_buf, bytes_out, cudaMemcpyDeviceToHost, st);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(st);
+    }
+    if (err != cudaSuccess) {
+        nvfp4_cuda_log_failure("MXFP6 tscale kernel/sync", err);
+        cudaGetLastError();
+        return false;
+    }
+
+    return true;
 }

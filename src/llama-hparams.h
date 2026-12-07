@@ -3,17 +3,34 @@
 #include "llama.h"
 
 #include <array>
+#include <bitset>
 #include <cassert>
 
 // bump if necessary
-#define LLAMA_MAX_LAYERS  512
-#define LLAMA_MAX_EXPERTS 512 // Qwen3 Next
+#define LLAMA_MAX_LAYERS    512
+#define LLAMA_MAX_EXPERTS   1024 // Kimi K3
+#define LLAMA_MAX_PLE_NGRAM 8    // qwen4exp
+#define LLAMA_MAX_PLE_HEADS 64   // qwen4exp
 
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX        = 1,
     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID        = 2,
     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT = 3, // applied to the router weights instead of the logits
+    LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS  = 4,
+};
+
+enum llama_non_causal_type {
+    LLAMA_NON_CAUSAL_TYPE_ALL        = 0,
+    LLAMA_NON_CAUSAL_TYPE_SWA_ONLY   = 1,
+    LLAMA_NON_CAUSAL_TYPE_SWA_FULL   = 2,
+    LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY = 3,
+};
+
+enum llama_rope_section_order {
+    LLAMA_ROPE_SECTION_ORDER_UNSPECIFIED = -1,
+    LLAMA_ROPE_SECTION_ORDER_TYXZ        = 0,
+    LLAMA_ROPE_SECTION_ORDER_ZYXT        = 1,
 };
 
 enum llama_swa_type {
@@ -217,6 +234,59 @@ struct llama_hparams {
     uint32_t indexer_n_head    = 0;
     uint32_t indexer_head_size = 0;
     uint32_t indexer_top_k     = 0;
+    uint32_t indexer_kpool     = 0;
+    bool     indexer_kpool_select_tail = true;
+    uint32_t indexer_kpool_row = 3;
+    bool     indexer_kpool_by_order = false;
+
+    // Qwen4 / DeepSeek-V4 HC & PLE
+    std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> kv_source_impl = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> rope_pattern = {};
+    std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios = {};
+
+    uint32_t dsv4_hc_mult         = 0;
+    bool     dsv4_hc_single_pass  = false;
+    uint32_t dsv4_hc_sinkhorn_iters = 0;
+    float    dsv4_hc_eps          = 0.0f;
+    uint32_t dsv4_o_group_count   = 0;
+    uint32_t dsv4_o_lora_rank     = 0;
+    uint32_t hc_low_rank          = 0;
+    float    hc_magnitude         = 0.0f;
+
+    // DFlash / DFlash2 / DSpark / LiliCorr
+    uint32_t dflash_block_size       = 0;
+    uint32_t dflash_conv_group_size  = 0;
+    uint32_t dflash_conv_kernel_size = 0;
+    uint32_t dflash_selector_rank    = 0;
+    uint32_t dflash_selector_top_k   = 0;
+    bool     dflash_softcap_post     = false;
+    uint32_t dspark_f_rnn            = 0;
+    uint32_t lilicorr_hidden_size    = 0;
+    uint32_t n_embd_inp_enc_impl     = 0;
+    uint32_t n_embd_inp_enc() const { return n_embd_inp_enc_impl > 0 ? n_embd_inp_enc_impl : n_embd_inp(); }
+    uint32_t ple_ngram_size       = 0;
+    uint32_t ple_heads_per_ngram  = 0;
+    uint32_t ple_conv_kernel      = 0;
+    uint32_t ple_n_heads          = 0;
+    uint32_t ple_head_dim         = 0;
+    uint32_t ple_eos_token_id     = 0;
+    uint32_t ple_image_token_id   = 0;
+    uint32_t ple_embd_token       = 0;
+    uint32_t ple_n_modules        = 1;
+    std::bitset<LLAMA_MAX_LAYERS> is_ple_impl;
+    std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> ple_layer_multipliers = {};
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS> ple_head_offsets = {};
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS> ple_head_vocab_sizes = {};
+
+    enum llama_non_causal_type    non_causal_type    = LLAMA_NON_CAUSAL_TYPE_ALL;
+    enum llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
+
+    bool     is_ple(uint32_t il) const;
+    uint32_t ple_conv_state() const;
+    uint32_t n_ff_exp_layer(uint32_t il = 0) const;
+    uint32_t kv_source(uint32_t il) const;
+    bool     has_rope(uint32_t il) const;
 
     // qwen3vl deepstack
     // When parsed from GGUF, this implies the first N layers consume the first
@@ -233,6 +303,13 @@ struct llama_hparams {
 
     // gemma4 per-layer embedding
     uint32_t n_embd_per_layer = 0;
+
+    // lilicorr draft candidate top-k
+    uint32_t lilicorr_candidate_topk = 0;
+    uint32_t lilicorr_num_heads      = 0;
+    uint32_t lilicorr_layers         = 0;
+    float    lilicorr_vector_eps     = 0.0f;
+    float    lilicorr_logit_scale    = 0.0f;
 
     // needed by encoder-decoder models (e.g. T5, FLAN-T5)
     // ref: https://github.com/ggml-org/llama.cpp/pull/8141

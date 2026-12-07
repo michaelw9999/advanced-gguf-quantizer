@@ -156,7 +156,8 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
-        LLAMA_FTYPE_MOSTLY_MXFP8         = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_MXFP8         = 43, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_MXFP6_E2M3    = 50, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_MXFP4         = 44, // except 1d tensors
 
@@ -179,6 +180,10 @@ extern "C" {
         LLAMA_NV4MX6_POLICY_AUTO            = 4,
         LLAMA_NV4MX6_POLICY_BF16_MX6        = 5,
         LLAMA_NV4MX6_POLICY_BF16_MX6_SSE    = 6,
+        LLAMA_NV4MX6_POLICY_NV4_PROMOTE_MX8 = 7,
+        LLAMA_NV4MX6_POLICY_MX8_DEMOTE_NV4  = 8,
+        LLAMA_NV4MX6_POLICY_BF16_MX8        = 9,
+        LLAMA_NV4MX6_POLICY_BF16_MX8_SSE    = 10,
     };
 
     enum llama_rope_scaling_type {
@@ -223,6 +228,20 @@ extern "C" {
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
         LLAMA_CONTEXT_TYPE_MTP     = 1,
+    };
+
+    // the head on the block of a DFlash draft model
+    enum llama_dflash_variant {
+        LLAMA_DFLASH_VARIANT_NONE     = -1,
+        LLAMA_DFLASH_VARIANT_DFLASH   = 0,
+        LLAMA_DFLASH_VARIANT_DFLASH2  = 1,
+        LLAMA_DFLASH_VARIANT_DSPARK   = 2,
+        LLAMA_DFLASH_VARIANT_LILICORR = 3,
+    };
+
+    enum llama_process_type {
+        LLAMA_PROCESS_TYPE_ENCODE,
+        LLAMA_PROCESS_TYPE_DECODE,
     };
 
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
@@ -347,6 +366,7 @@ extern "C" {
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
+        bool load_mtp;        // whether to load MTP layers
     };
 
     struct llama_sampler_seq_config {
@@ -362,7 +382,8 @@ extern "C" {
         uint32_t n_ubatch;          // physical maximum batch size
         uint32_t n_seq_max;         // max number of sequences (i.e. distinct states for recurrent models)
         uint32_t n_rs_seq;          // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
-        uint32_t n_outputs_max;     // max outputs in a ubatch (0 = n_batch)
+        uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
+        uint32_t n_outputs_max_per_seq; // max outputs per seq in a ubatch (0 = n_outputs_max)
         int32_t  n_threads;         // number of threads to use for generation
         int32_t  n_threads_batch;   // number of threads to use for batch processing
 
@@ -412,6 +433,9 @@ extern "C" {
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)
         struct llama_sampler_seq_config * samplers;
         size_t                            n_samplers;
+
+        // optional paired context (e.g. target context for a DFlash/DSpark draft context)
+        struct llama_context * ctx_other;
     };
 
     struct llama_model_tensor_override {
@@ -998,6 +1022,59 @@ extern "C" {
     LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,
               struct llama_batch   batch);
+
+    //
+    // Extended batch API
+    //
+
+    struct llama_batch_ext;
+
+    struct llama_embd {
+        const float * data;
+        size_t n_rows; // number of embedding rows in data
+        size_t n_embd; // size of one row
+    };
+
+    LLAMA_API struct llama_batch_ext * llama_batch_ext_init (struct llama_context * ctx);
+    LLAMA_API void                     llama_batch_ext_free (struct llama_batch_ext * batch);
+    LLAMA_API void                     llama_batch_ext_clear(struct llama_batch_ext * batch);
+
+    LLAMA_API int32_t llama_batch_ext_add      (struct llama_batch_ext * batch, llama_seq_id seq_id);
+    LLAMA_API int32_t llama_batch_ext_add_token(struct llama_batch_ext * batch, llama_seq_id seq_id, llama_token id);
+    LLAMA_API int32_t llama_batch_ext_add_embd (struct llama_batch_ext * batch, llama_seq_id seq_id, struct llama_embd embd);
+    LLAMA_API bool    llama_batch_ext_add_seq  (struct llama_batch_ext * batch, int32_t idx, llama_seq_id seq_id);
+    LLAMA_API bool    llama_batch_ext_set_embd_token    (struct llama_batch_ext * batch, int32_t idx, struct llama_embd embd);
+    LLAMA_API bool    llama_batch_ext_set_embd_state    (struct llama_batch_ext * batch, int32_t idx, struct llama_embd embd);
+    LLAMA_API int32_t llama_batch_ext_add_embd_row      (struct llama_batch_ext * batch, llama_seq_id seq_id, int32_t row);
+    LLAMA_API bool    llama_batch_ext_set_embd_state_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
+    LLAMA_API bool    llama_batch_ext_set_output_embd   (struct llama_batch_ext * batch, int32_t idx, bool value);
+    LLAMA_API bool    llama_batch_ext_set_output_logits (struct llama_batch_ext * batch, int32_t idx, bool value);
+    LLAMA_API bool    llama_batch_ext_set_pos           (struct llama_batch_ext * batch, int32_t idx, const llama_pos * pos);
+
+    LLAMA_API int32_t llama_process(
+                                struct llama_context * ctx,
+                             enum llama_process_type   type,
+                              struct llama_batch_ext * batch);
+
+    // NextN / DFlash / DSpark model and context queries
+    LLAMA_API enum llama_dflash_variant llama_model_dflash_variant(const struct llama_model * model);
+    LLAMA_API int32_t         llama_model_dflash_selector_top_k(const struct llama_model * model);
+    LLAMA_API const int32_t * llama_model_target_layer_ids     (const struct llama_model * model);
+    LLAMA_API uint32_t        llama_model_target_layer_ids_n   (const struct llama_model * model);
+
+    LLAMA_API void    llama_set_embeddings_nextn          (struct llama_context * ctx, bool value, bool masked);
+    LLAMA_API void    llama_set_nextn_layer_offset        (struct llama_context * ctx, int32_t offset);
+    LLAMA_API float * llama_get_embeddings_nextn          (struct llama_context * ctx);
+    LLAMA_API float * llama_get_embeddings_nextn_ith      (struct llama_context * ctx, int32_t i);
+    LLAMA_API void    llama_set_embeddings_layer_inp      (struct llama_context * ctx, uint32_t lid, bool value);
+    LLAMA_API float * llama_get_embeddings_layer_inp      (struct llama_context * ctx, uint32_t lid);
+    LLAMA_API void    llama_set_embeddings_layer_inp_dev  (struct llama_context * ctx, bool value);
+    LLAMA_API bool    llama_supports_embd_row             (const struct llama_context * ctx);
+    LLAMA_API bool    llama_set_embeddings_nextn_dev      (struct llama_context * ctx, bool value);
+    LLAMA_API bool    llama_get_embeddings_nextn_rows     (struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
+    LLAMA_API bool    llama_set_embeddings_nextn_rows     (struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+    LLAMA_API bool    llama_set_ctx_state_src             (struct llama_context * ctx, struct llama_context * ctx_src);
+    LLAMA_API struct llama_context * llama_get_ctx_other  (struct llama_context * ctx);
 
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
@@ -1595,7 +1672,9 @@ extern "C" {
     LLAMA_API bool llama_opt_param_filter_all(const struct ggml_tensor * tensor, void * userdata);
 
     struct llama_opt_params {
-        uint32_t n_ctx_train; // assumed context size post training, use context size specified in llama_context if 0
+        uint32_t n_ctx_train; // tokens in one optimizer microbatch; use the llama_context batch size if 0
+        uint32_t gradient_accumulation_steps; // 0 keeps the legacy n_batch/n_ubatch period
+        int64_t initial_optimizer_step; // completed optimizer steps before resume
 
         llama_opt_param_filter param_filter; // callback for determining which tensors contain trainable parameters
         void * param_filter_ud;              // userdata for determining which tensors contain trainable parameters
@@ -1603,10 +1682,30 @@ extern "C" {
         ggml_opt_get_optimizer_params get_opt_pars; // callback for calculating optimizer parameters
         void * get_opt_pars_ud;                     // userdata for calculating optimizer parameters
 
+        enum ggml_opt_loss_type loss_type;
         enum ggml_opt_optimizer_type optimizer_type;
+        ggml_opt_external_optimizer_step external_validate;
+        ggml_opt_external_optimizer_finish external_validate_finish;
+        ggml_opt_external_optimizer_step external_step;
+        void *                           external_step_ud;
+        ggml_opt_external_optimizer_finish external_finish;
+        ggml_opt_parameter_gradient_consumed parameter_gradient_consumed;
+        ggml_param_gradient_consumer_t       parameter_gradient_consumer;
+        ggml_param_gradient_finalizer_t      parameter_gradient_finalizer;
+        void                               * parameter_gradient_consumer_ud;
+        ggml_opt_external_optimizer_phase    external_phase;
+        ggml_opt_graph_validator graph_validator;
+        void *                   graph_validator_ud;
+        int32_t                  activation_checkpoint_interval;
     };
 
     LLAMA_API void llama_opt_init(struct llama_context * lctx, struct llama_model * model, struct llama_opt_params lopt_params);
+
+    // Construct, audit, and allocate one training graph without executing it.
+    // This does not evaluate the graph or call any optimizer update callback.
+    LLAMA_API bool llama_opt_preflight(
+            struct llama_context * lctx,
+            ggml_opt_dataset_t     dataset);
 
     LLAMA_API void llama_opt_epoch(
             struct llama_context    * lctx,
@@ -1616,6 +1715,22 @@ extern "C" {
             int64_t                   idata_split,
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
+
+    // Train an auxiliary graph whose input includes one F32 embedding/hidden
+    // row per dataset token. Rows are ordered exactly like the dataset and
+    // have width llama_model_n_embd(model).
+    LLAMA_API void llama_opt_epoch_with_embeddings(
+            struct llama_context    * lctx,
+            ggml_opt_dataset_t        dataset,
+            const float             * embeddings,
+            size_t                    embedding_count,
+            ggml_opt_result_t         result_train,
+            ggml_opt_result_t         result_eval,
+            int64_t                   idata_split,
+            ggml_opt_epoch_callback   callback_train,
+            ggml_opt_epoch_callback   callback_eval);
+
+    LLAMA_API const char * llama_opt_last_error(const struct llama_context * lctx);
 
 #ifdef __cplusplus
 }
