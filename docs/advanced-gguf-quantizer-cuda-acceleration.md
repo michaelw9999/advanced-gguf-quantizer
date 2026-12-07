@@ -11,11 +11,6 @@ CUDA performs the heavy tensor encoding and runtime model evaluation.
 - Full-tensor NVFP4 runtime tensor writes copy canonical `block_nvfp4` GGUF
   bytes directly to device memory (upstream Blackwell MMQ/MMVQ kernels consume
   canonical `block_nvfp4` directly without a separate repack layout).
-- Advanced GGUF Trainer can update resident Blackwell MXFP6 tiles directly with
-  scale-only hysteresis, without a second NVFP4 cache or F32 weight master.
-- Packed NVFP4 and MXFP6 trainer updates validate CUDA allocation identity and
-  operand byte ranges before launch, so allocator address reuse and stale
-  geometry fail closed.
 - Measured candidate evaluation loads a runtime model once, patches candidate
   tensors, and runs `llama-perplexity` style decode on CUDA.
 - `llama-imatrix` can run model execution on CUDA and then collect activation

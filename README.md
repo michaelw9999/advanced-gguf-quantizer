@@ -1,240 +1,140 @@
 # advanced-gguf-quantizer
 
-`advanced-gguf-quantizer` is a llama.cpp-derived, CUDA accelerated GGUF quantization toolkit for
-creating, inspecting, evaluating, improving, and testing GGUF models. The first
-focus initially was Blackwell NVFP4 and MXFP6, but now this quantizer has
-expanded to OCP MXFP8 as well. A BF16 GGUF, imatrix, dataset, and KLD file are
-used together
-to search and tune for the best possible combination of scales and mixed tensor types.
+A CUDA-accelerated, `llama.cpp`-derived GGUF quantization toolkit built for NVIDIA Blackwell **`NVFP4`**, standard **OCP `MXFP8`**, **`NVFP4_MXFP8`** mixed allocation, Refined Scale Fit (RSF) K-quants, and experimental **`MXFP6_E2M3`**.
 
-This tool is still in the absolute earliest stages of development and is still a rapidly changing work in progress.  More features and improvements are still on the way.
+Published GGUF releases: <https://huggingface.co/michaelw9999>
 
-A new strategy called Refined Scale Fit (RSF) is  used on Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, and NVFP4 for changing the scales and re-fitting using imatrix supported data.
+> [!NOTE]
+> Quantizes local GGUF files only. Convert Hugging Face checkpoints to BF16/F16 GGUF first using upstream `llama.cpp`.
 
-Logit KLD files are used during the process to tune and adjust through a series of candidate policies and different types of quantizations to determine which has the lowest error for that particular tensor and how the imatrix affects the ppl/kld data.  
-The tool will also self determine using a weighted score how to promote more error prone or sensitive tensors to higher bit GGUF types such as Q4_K, Q5_K, Q6_K, MXFP6 (not by default), MXFP8, or Q8_0 when the measured error profile justifies both bpw/size and speed tradeoff.
+---
 
-Models created with this tool are posted at:
-https://huggingface.co/michaelw9999
+## Key Features (Beyond Upstream `llama.cpp`)
 
-This repository keeps a limited set of the original llama.cpp tools:
+### GPU-Accelerated Quantization
+- **Quantize on CUDA, not CPU loops:** Warp-parallel `NVFP4` and `MXFP6_E2M3` CUDA encoders with persistent eval workers and a VRAM-resident weight-sample bank.
+- **Multi-GPU & overlapped I/O:** Spreads 3D MoE expert slices across all visible GPUs (`CUDA_VISIBLE_DEVICES`) while overlapping disk reads, encoding, and GGUF writes.
+- **Bounded-RAM streaming:** Streams massive row-wise CPU tables (such as Qwen4 per-layer embeddings) in bounded buffers.
 
-- `llama-quantize`: the primary command and preferred entry
-  point
-- `advanced-gguf-quantizer`:  binary for new subcommands.
-- `llama-imatrix`: calibration imatrix generation.
-- `llama-perplexity`: PPL and saved-logit KLD reporter
-- `llama-completion`: quickly tests produced GGUFs.
+### Real Logit-Level KLD Optimization
+- **In-VRAM runtime patch search:** Loads the model on GPU once, patches candidate tensors directly in VRAM, and evaluates true saved-logit KLD (`mean`, `p99`, `p99.9`, `max KLD`, `RMS Δp`, `same-top %`).
+- **Fast candidate pruning:** Uses successive halving in `NVFP4` refine and Stage-B pre-screening before spending the full KLD budget.
+- **Budgeted sensitivity promotion:** Promotes only the highest-error tensors to `MXFP8`, `Q6_K`, `Q8_0`, or `BF16` within an explicit MB or BPW target.
 
+### Higher-Accuracy Scale Fitting
+- **Refined Scale Fit (RSF):** Imatrix-guided scale refitting for `NVFP4` and classic K-quants (`Q2_K`–`Q6_K`).
+- **Four-Over-Six + activation scales:** Adaptive `NVFP4` encoding, calibrated `imatrix-rms` input scales, and tied QKV/gate/up scale groups.
 
-This tool requires the input GGUF files to be present locally.
-It does not download models, import Hugging Face checkpoints, or convert checkpoints.
+### Resumable Runs & Fast Surgical Patching
+- **Resumable saved-logit KLD (`llama-perplexity`):** Supports `--save-all-logits` resume with header and token-table validation, alongside atomic checkpointed `llama-imatrix`.
+- **Checkpointed search (`checkpoint-key.json`):** Resume long selector runs safely without recomputing completed passes.
+- **Bit-identical `--patch-base` swaps:** Upgrade specific layers or host-RAM tables in seconds by copying unchanged tensors and `.scale`/`.input_scale` metadata verbatim.
+- **Reproducible run provenance:** Emits locked recipes (`recipe.lock.toml`), `assignment.jsonl`, `run-manifest.json`, `quantization-report.md`, and smoke scripts, plus an interactive TUI / `wizard`.
 
-## Alpha Notice
+### Modern Formats & Model Safety
+- **OCP `MXFP8` + pure-Blackwell profiles:** Standard OCP E4M3 (`MXFP8`, CPU + Blackwell CUDA), `nvfp4_mxfp8`, `mxfp8_nvfp4`, and `nvfp4_pure` (zero K-quant leakage), plus native CUDA `GET_ROWS` for `NVFP4`.
+- **Sparse-MoE & MTP safety:** Automatically preserves BF16 backbone weights (`hc_*`, shared experts, attention, output) in sparse-MoE `MXFP8`, picks `Q8_0` for oversized host-RAM lookups (`ne[0] % 256 != 0`), and preserves MTP/NextN tensors by default.
 
-This tool and MXFP6/E2M3 is experimental and is not supported by NVIDIA or llama.cpp. If
-official MXFP6 support appears later, the official format may change and GGUF
-models created here may not work with future runtimes.
+---
 
-MXFP6 is not enabled by default, but the tool can make MXFP6 quantizations and also use MXFP6 mixed with other tensor types in the model evaluation strategy.
+## Latest Improvements
 
-MXFP8 is the standard OCP MX E4M3 format: 32 E4M3 values share one E8M0
-scale. It is available as a direct 8.25 bpw GGUF profile with CPU and CUDA
-runtime support. Unlike the repository's MXFP6_E2M3 extension, MXFP8 is not a
-private experimental encoding.
+- **Dense & MoE pipeline speedups:** Stratified tensor-level autotuning shared across 3D MoE experts, per-slice MoE selector block capping, persistent CUDA autotune workers, and multi-GPU overlapped I/O.
+- **OCP `MXFP8` & Blackwell kernels:** Canonical `NVFP4` + Proposal A-Smem `MXFP8` Blackwell CUDA kernels and built-in sparse-MoE `MXFP8` / `nvfp4_pure` profile defaults.
+- **Qwen4 (`qwen4exp`) support:** Hybrid indexer cache, MTP preservation, automatic FP8 per-layer `.scale` loading, and `Q8_0` host-RAM lookup defaults.
+- **`MXFP6_E2M3` type-50 alignment & build fixes:** Migrated off type `42` (now upstream `Q2_0`) to maintainer-owned ID `50`, plus NCCL header typedefs for out-of-the-box `-DGGML_CUDA=ON` builds.
 
-MXFP6_E2M3 uses maintainer-owned GGUF tensor and file type ID 50. Older MXFP6
-artifacts that used tensor type ID 42 must be migrated or regenerated because
-upstream llama.cpp now assigns tensor type ID 42 to Q2_0.
-
-Feedback is requested. The latest full CUDA MXFP6 branch can be installed from
-<https://github.com/michaelw9999/llama.cpp/tree/mxfp6-cuda>.
-The initial llama.cpp MXFP6 CPU only PR is located at
-<https://github.com/ggml-org/llama.cpp/pull/22671>.
-
-## What This Does
-
-- Designed to create NVFP4, MXFP8, MXFP6, and mixed NVFP4/MXFP6 GGUFs with proper tensor and input scales.
-- Uses RSF (Refined Scale Fit) for supported K-quants and NVFP4 scale fitting.
-- Selects quantization types tensor-by-tensor based on set parameters/recipe or mode.
-- Offers `fast`, `normal`, and `deep` work modes for quantizer search depth.
-- Allows existing GGUFs to easily be patched to further improve them or swap tensor types.
-- Uses CUDA accelerated improvements for tensor encoding, `llama-perplexity`,
-  `llama-imatrix`, and in-memory runtime patch edits.
-- Allows start and stop and resume on quantizing, creating imatrix, or saving logits.
-- Creates activation-aware quantization for NVFP4 using imatrix input scales.
-- Offers recipe and project files for reproducible runs.
-- Creates run artifacts: locked recipe, run log, tensor assignment log, manifest,
-  `checkpoint-key.json`, quantization report, and validation scripts.
-- Checkpointed candidate search so interrupted long runs can resume safely.
-- In-place repair and edit feature for existing GGUFs.
-- p99 and p999 KLD gates in quality mode, visible in reports.
-- Fused decision units for grouped tensor choices.
-- Best-candidate reporting determined by defined quality and budget choices.
-- A text UI and wizard for guided recipe creation, monitoring, recovery, repair,
-  and inspection. [Still needs improvement]
-- Agent-guided quantization in [SKILLS.md](SKILLS.md) for automated runs.
-
-- This README is still a work in progress.  The tool has more features and improvements than are listed here.
+---
 
 ## Build
 
-Use a fresh build directory:
-
 ```bash
-cmake -S . -B build -DGGML_CUDA=ON
+cmake -S . -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 20
 ```
 
-Expected binaries are in `build/bin/`.
+Add optional benchmark and memory-sizing helpers:
+
+```bash
+cmake -S . -B build \
+  -DGGML_CUDA=ON \
+  -DADVANCED_GGUF_QUANTIZER_BUILD_BENCH=ON \
+  -DADVANCED_GGUF_QUANTIZER_BUILD_FIT_PARAMS=ON \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 20
+```
+
+---
 
 ## Quick Start
 
-Inspect the source GGUF:
-
+### 1. Fast One-Pass Quantization
 ```bash
-./build/bin/llama-quantize inspect models/source-bf16.gguf
+./build/bin/llama-quantize --imatrix runs/imatrix.gguf \
+  models/model-bf16.gguf runs/model-mxfp8.gguf MXFP8
+
+# Or via a recipe (mxfp8, nvfp4, nvfp4_pure, nvfp4_mxfp8, mxfp8_nvfp4, mxfp6, nvfp4_mxfp6, mxfp6-primary, q8_0)
+./build/bin/advanced-gguf-quantizer recipe init --profile mxfp8 --output recipe.toml
+./build/bin/advanced-gguf-quantizer run recipe.toml --project runs/mxfp8 --yes
 ```
 
-Create a starting recipe:
-
+### 2. Full Quality Pipeline (Imatrix + Saved-Logit KLD)
 ```bash
-./build/bin/advanced-gguf-quantizer recipe init --profile nvfp4 --output recipes/model.toml
+./build/bin/advanced-gguf-quantizer recipe init --profile nvfp4_mxfp8 --output recipe.toml
+# Edit [io], [calibration], and [evaluation] paths in recipe.toml, then print exact commands:
+./build/bin/advanced-gguf-quantizer imatrix-command recipe.toml
+./build/bin/advanced-gguf-quantizer kld-command recipe.toml
+
+./build/bin/advanced-gguf-quantizer recipe validate recipe.toml
+./build/bin/advanced-gguf-quantizer plan recipe.toml
+./build/bin/advanced-gguf-quantizer run recipe.toml --project runs/nvfp4_mxfp8 --yes
 ```
 
-Edit the recipe fields for your files:
-
-```toml
-[io]
-input = "models/source-bf16.gguf"
-output = "runs/model/model-nvfp4-mxfp6.gguf"
-
-[calibration]
-corpus = "data/calibration.txt"
-imatrix = "runs/model/imatrix.dat"
-
-[evaluation]
-bf16_reference = "models/source-bf16.gguf"
-corpus = "data/eval.txt"
-kld_base = "runs/model/bf16.kld"
-
-[target]
-precision_mode = "nvfp4"
-target_bpw = 4.8
-
-[quantizer]
-mode = "normal" # fast | normal | deep
-```
-
-Generate an imatrix:
-
+### 3. Inspect, Surgically Patch, or Smoke Test
 ```bash
-./build/bin/llama-imatrix \
-  -m models/source-bf16.gguf \
-  -f data/calibration.txt \
-  -o runs/model/imatrix.dat
+./build/bin/advanced-gguf-quantizer inspect runs/model.gguf --tensors
+
+./build/bin/llama-quantize --patch-base runs/model.gguf \
+  --tensor-type 'per_layer_token_embd\.weight=q8_0' \
+  models/model-bf16.gguf runs/model-patched.gguf MXFP8
+
+./build/bin/llama-completion -m runs/model.gguf -ngl 99 -p "Capital of France:" -n 64 --temp 0
 ```
 
-Generate a saved-logit KLD base:
-
+### 4. Interactive Text UI & Wizard
 ```bash
-./build/bin/advanced-gguf-quantizer kld-command recipes/model.toml
+./build/bin/advanced-gguf-quantizer
+./build/bin/advanced-gguf-quantizer wizard --output recipe.toml
 ```
 
-Inspect the planned command without writing a model:
+---
 
-```bash
-./build/bin/advanced-gguf-quantizer recipe validate recipes/model.toml
-./build/bin/advanced-gguf-quantizer plan recipes/model.toml
-```
+## Choosing a Format
 
-Run real quantization:
+| Profile | Best For | Key Behavior |
+| --- | --- | --- |
+| **`nvfp4_mxfp8`** *(Recommended 4-bit)* | Best Blackwell speed-quality Pareto frontier on 24–32 GB GPUs | `MXFP8` for sensitive projections/experts + CUDA-tuned `NVFP4` bulk, zero K-quants |
+| **`nvfp4`** / **`nvfp4_pure`** | Maximum compression and decode throughput | Four-Over-Six + RSF + `imatrix-rms` input scales (`nvfp4_pure` uses NVFP4 only) |
+| **`mxfp8`** | Nearest-to-BF16 precision (`8.25` bpw) | Standard OCP E4M3 (CPU + CUDA) with automatic sparse-MoE BF16 backbone protection |
+| **`mxfp6`** / **`nvfp4_mxfp6`** | Experimental 6-bit / mixed runs (`MXFP6_E2M3`) | Opt-in only; higher precision than `NVFP4` where experimental GGUFs are acceptable |
+| **RSF K-Quants (`Q2_K`–`Q6_K`)** | Broad non-Blackwell GPU and CPU compatibility | Imatrix RSF scale refitting + saved-logit KLD selection |
 
-```bash
-./build/bin/advanced-gguf-quantizer run recipes/model.toml --project runs/model --yes
-```
+Selector modes (`--mode`): `fast` (quick check), `normal` (default), `deep` (full Stage-A/B search with `p99`/`p999` KLD gates).
 
-Inspect and test the result:
+---
 
-```bash
-./build/bin/llama-quantize inspect runs/model/model-nvfp4.gguf
-./build/bin/llama-completion -m runs/model/model-nvfp4.gguf -p "The model is"
-```
+## Experimental Notice (`MXFP6_E2M3`)
 
-## Example Paths
+`MXFP6_E2M3` is experimental and unsupported by NVIDIA and upstream `llama.cpp`; future official formats may require regenerating GGUFs. It uses maintainer-assigned GGUF tensor/file type ID **`50`** (older type-`42` artifacts conflict with upstream `Q2_0` and must be regenerated). Standard OCP **`MXFP8`** is unaffected and has both CPU and Blackwell CUDA support.
 
-Compact Qwen-style dense or MTP model:
+MXFP6 feedback & runtime branches: <https://github.com/michaelw9999/llama.cpp/tree/mxfp6-cuda> and <https://github.com/ggml-org/llama.cpp/pull/22671>.
 
-```bash
-./build/bin/advanced-gguf-quantizer recipe init --profile nvfp4_mxfp6 --output recipes/qwen.toml
-./build/bin/advanced-gguf-quantizer run recipes/qwen.toml --project runs/qwen --yes
-```
+---
 
-Quality-first MoE model:
+## Tools & Documentation
 
-```bash
-./build/bin/advanced-gguf-quantizer recipe init --profile mxfp6-primary --output recipes/moe.toml
-./build/bin/advanced-gguf-quantizer run recipes/moe.toml --project runs/moe --yes
-```
+**Binaries:** `llama-quantize`, `advanced-gguf-quantizer`, `llama-imatrix`, `llama-perplexity`, `llama-completion`, plus optional `llama-bench` and `llama-fit-params`.
 
-Direct OCP MXFP8 model:
-
-```bash
-./build/bin/advanced-gguf-quantizer recipe init --profile mxfp8 --output recipes/mxfp8.toml
-./build/bin/advanced-gguf-quantizer run recipes/mxfp8.toml --project runs/mxfp8 --yes
-```
-
-Repair or edit an existing GGUF:
-
-```bash
-./build/bin/advanced-gguf-quantizer recipe init --profile repair --output recipes/repair.toml
-./build/bin/advanced-gguf-quantizer run recipes/repair.toml --project runs/repair --yes
-```
-
-Use `plan` to inspect a recipe. For model production, launch `run`; it writes
-real artifacts and does not waste time on fake quantization passes.
-
-## Choosing NVFP4, MXFP8, MXFP6, Or Mixed
-
-`NVFP4` when smaller size and Blackwell speed matter most. It is the smallest
-advanced mode but has more quantization error, so quality runs should rely on
-imatrix, saved-logit KLD evidence, p99/p999 tails, and tensor-by-tensor
-promotions for more error prone or sensitive layers.
-
-`MXFP8` when a standardized microscaling E4M3 format and higher precision
-matter more than compact size. It uses 8.25 bpw, has CPU execution, and uses
-native scaled FP8 matrix paths on Blackwell CUDA where the operation shape
-allows it.
-
-`MXFP6_E2M3` when quality matters more than file size. It is larger than
-NVFP4 but useful for sensitive tensors, MoE experts, output/head tensors,
-or models where NVFP4-only error is high. MXFP6 is still experimental and should
-be selected deliberately.
-
-`NVFP4_MXFP6` will make the fastest, best balanced model. The allocator can either:
-
-- use MXFP6 to improve an NVFP4-first model while keeping the model compact;
-- use MXFP6 as the primary target and demote selected tensors to NVFP4 to increase speed
-and reduce model size, when measured quality loss is acceptable.
-
-Fallback types such as `MXFP6_E2M3`, `Q4_K`, `Q6_K`, `Q8_0`, `BF16`, and
-`F16` remain available for tensor policy, size and speed-aware candidate assignment,
-output/head handling, exclusions, or repair.
-
-For KLD selector runs, choose a quantizer mode:
-
-- `fast`: smallest search for relatively quick iteration.
-- `normal`: default time/search balance for typical use
-- `deep`: longest, deepest search for finding incremental last remaining quality
-
-## Documentation
-
-- [Documentation index](docs/README.md)
-- [Notices and attribution](NOTICE.md)
-- [Flag and workflow guide](docs/advanced-gguf-quantizer-flags.md)
-- [Layer policy guide](docs/advanced-gguf-quantizer-layer-policy.md)
-- [CUDA acceleration guide](docs/advanced-gguf-quantizer-cuda-acceleration.md)
-- [Imatrix and KLD guide](docs/advanced-gguf-quantizer-imatrix-kld.md)
-- [NVFP4 GGUF contract](docs/advanced-gguf-quantizer-nvfp4-contract.md)
-- [MXFP8 GGUF contract](docs/advanced-gguf-quantizer-mxfp8-contract.md)
-- [AI agent guide](SKILLS.md)
+- [Documentation index](docs/README.md) · [Notices and attribution](NOTICE.md) · [AI agent guide](SKILLS.md)
+- [Flag & workflow guide](docs/advanced-gguf-quantizer-flags.md) · [Layer policy](docs/advanced-gguf-quantizer-layer-policy.md) · [CUDA acceleration](docs/advanced-gguf-quantizer-cuda-acceleration.md)
+- [Imatrix & KLD](docs/advanced-gguf-quantizer-imatrix-kld.md) · [NVFP4 contract](docs/advanced-gguf-quantizer-nvfp4-contract.md) · [MXFP8 contract](docs/advanced-gguf-quantizer-mxfp8-contract.md)
