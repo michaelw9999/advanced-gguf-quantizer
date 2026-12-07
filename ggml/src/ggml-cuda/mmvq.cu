@@ -474,7 +474,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     return ne11 <= MMVQ_MAX_BATCH_SIZE;
 }
 
-#if !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 template <int ncols_dst>
 static __device__ __forceinline__ void dot_mxfp8_block(
         const block_mxfp8 & b, const int lane,
@@ -485,12 +485,13 @@ static __device__ __forceinline__ void dot_mxfp8_block(
     const float2 w1 = ggml_cuda_e4m3x2_to_fp32x2(q2.x >> 16);
     const float2 w2 = ggml_cuda_e4m3x2_to_fp32x2(q2.y);
     const float2 w3 = ggml_cuda_e4m3x2_to_fp32x2(q2.y >> 16);
-    const float d = ggml_cuda_e8m0_to_fp32(b.e[lane >> 2]);
+    const uint8_t e = b.e[lane >> 2];
+    const float d = ggml_cuda_e8m0_to_fp32(e == 0 ? 1 : e);
 #pragma unroll
     for (int col = 0; col < ncols_dst; ++col) {
         const float dot = (w0.x * y0[col].x + w0.y * y0[col].y) + (w1.x * y0[col].z + w1.y * y0[col].w) +
                           (w2.x * y1[col].x + w2.y * y1[col].y) + (w3.x * y1[col].z + w3.y * y1[col].w);
-        sum[col] = __fmaf_rn(dot, d, sum[col]);
+        sum[col] = __fmaf_rn(e == 0 ? __fmul_rn(dot, 0.5f) : dot, d, sum[col]);
     }
 }
 
@@ -679,7 +680,7 @@ static void launch_mul_mat_vec_mxfp8(
             GGML_ABORT("fatal error");
     }
 }
-#endif // !defined(GGML_USE_HIP)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
@@ -1908,7 +1909,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
     }
 
-#if !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (!ids && src0->type == GGML_TYPE_MXFP8 && ne11 >= 1 && ne11 <= 2 && ne00 % QK_MXFP8 == 0) {
         GGML_ASSERT(fusion_local.x_scale == nullptr && fusion_local.gate_scale == nullptr);
         GGML_ASSERT(ne2 % ne02 == 0 && ne3 % ne03 == 0);
@@ -1936,7 +1937,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
         return;
     }
-#endif // !defined(GGML_USE_HIP)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
@@ -1945,7 +1946,6 @@ void ggml_cuda_mul_mat_vec_q(
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        CUDA_CHECK(cudaGetLastError());
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;

@@ -165,7 +165,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
     //we only support fusion for ncols_dst = 1 (and 2 for canonical MXFP8 W8A32)
-#if !defined(GGML_USE_HIP)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const bool mxfp8_2col = src0->type == GGML_TYPE_MXFP8 && dst->ne[1] == 2 && src0->ne[0] % QK_MXFP8 == 0;
 #else
     const bool mxfp8_2col = false;
